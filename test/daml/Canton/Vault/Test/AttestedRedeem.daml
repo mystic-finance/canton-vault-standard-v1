@@ -1,6 +1,7 @@
 -- | Queued redemptions from a vault priced by its oracle: filled in parts, the rest held, returned on reclaim.
 module Canton.Vault.Test.AttestedRedeem where
 
+import DA.Action (when)
 import DA.Assert ((===))
 import DA.Optional (fromSome, optionalToList)
 import DA.Foldable (forA_)
@@ -33,31 +34,34 @@ setupOracleOrdered fillOrder = do
   Some vault <- queryContractId env.registrar env.vaultCid
   vaultCid <- submit (actAs [env.registrar, env.custodian]) $
     archiveCmd env.vaultCid *> createCmd vault with
-      pricing = OraclePricing with oracle; latest = None; maxAge = days 1
+      pricing = OraclePricing with oracle; maxAge = days 1
       fillOrder
   let env' = env with vaultCid
   pure (env', oracle)
 
--- | Rolls the vault on the oracle's price, filling the given share of each earlier period's requests.
+-- | Rolls the vault on the oracle's price at the end of the period, filling the given share of each earlier period's
+-- requests.
 rollAt : Env -> Party -> Decimal -> [(Int, Decimal)] -> Script (Either SubmitError Env)
 rollAt env oracle price allotments = do
-  passTime (seconds 1)
   now <- current env
+  live <- queryContractId env.registrar now.priceCid
+  t <- getTime
+  forA_ live $ \p -> when (t < p.validUntil) (setTime (addRelTime p.validUntil (seconds (-1))))
   closed <- closeQueued now
   flows <- query @PeriodFlow env.registrar
   at <- getTime
-  Some vault <- fmap (.vault) <$> queryContractId env.registrar closed
+  Some closing <- fmap (.price) <$> queryContractId env.registrar closed
   a <- submit oracle do
     createCmd RateAttestation with
       oracle; vaultRegistrar = env.registrar; vaultId = env.vaultId
-      pricePerShare = price; effectiveAt = at; attestationId = "nav-" <> show vault.epoch
+      pricePerShare = price; effectiveAt = at; attestationId = "nav-" <> show closing.epoch
   r <- trySubmit env.registrar do
     exerciseCmd closed R.ClosedQueuedRedeemPeriod_Open with
       flowCids = [cid | (cid, flow) <- flows, flow.vaultId == env.vaultId]
       evidence = Attestation a
       validUntil = addRelTime at (hours 1)
       allotments
-  pure (fmap (\cid -> env with vaultCid = cid) r)
+  pure (fmap (\cid -> now with priceCid = cid) r)
 
 -- | The registrar's redemption account's holdings of the vault's shares.
 heldShares : Env -> Script [(ContractId Token, Decimal)]
@@ -79,6 +83,7 @@ fillTree env requests = do
   prices <- pricesOf env
   trySubmitTree (actAs env.venue <> discloseMany (optionalToList vd <> [env.usd.disclosure, env.shares.disclosure] <> locked <> poolDs <> heldDs)) do
     exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_Fulfil with
+      priceCid = toInterfaceContractId now.priceCid
       requestCids = map (.requestCid) requests
       priceCids = prices
       poolHoldingCids = map toInterfaceContractId pool
@@ -119,7 +124,7 @@ partFillHoldsTheRestAndFillsItLater = script do
   (_, req) <- queueRequest env env.alice "r1" 100.0
   Right env <- rollAt env oracle 1.0 [(1, 0.4)]
   Right tree <- fillTree env [req]
-  reported tree === [Withdrew with assets = 40.0; shares = 40.0; fromRequest = Some (RequestRef 1 "r1")]
+  reported tree === [Withdrew with assets = 40.0; shares = 40.0; fromRequest = Some (RequestRef 0 "r1")]
   unlocked env (usdId env) env.alice >>= (=== 40.0)
   map snd <$> heldShares env >>= (=== [60.0])
   rest <- requestNow env "r1"
@@ -127,10 +132,10 @@ partFillHoldsTheRestAndFillsItLater = script do
   (r.shares, r.filledIn) === (60.0, Some 2)
 
   Right env <- rollAt env oracle 1.0 [(1, 1.0)]
-  Some vault <- queryContractId env.registrar env.vaultCid
-  vault.totalShares === 60.0
+  Some price <- queryContractId env.registrar env.priceCid
+  price.totalShares === 60.0
   Right tree <- fillTree env [rest]
-  reported tree === [Withdrew with assets = 60.0; shares = 60.0; fromRequest = Some (RequestRef 1 "r1")]
+  reported tree === [Withdrew with assets = 60.0; shares = 60.0; fromRequest = Some (RequestRef 0 "r1")]
   unlocked env (usdId env) env.alice >>= (=== 100.0)
   heldShares env >>= (=== []) . map snd
   query @R.QueuedRedeemRequest env.alice >>= (=== []) . map snd
@@ -152,7 +157,7 @@ theRestTakesThePriceOfThePeriodThatFillsIt = script do
     _ <- holdingOf env.custodian env.usd.admin (usdId env) 10.0
     Right env <- rollAt env oracle price [(1, 1.0)]
     Right tree <- fillTree env [rest]
-    reported tree === [Withdrew with assets = paid; shares = 60.0; fromRequest = Some (RequestRef 1 "r1")]
+    reported tree === [Withdrew with assets = paid; shares = 60.0; fromRequest = Some (RequestRef 0 "r1")]
 
 -- | A period with nothing allotted is the vault's wait, so a first fill is priced from the first period that allotted
 -- the request's period; a fill the executors put off after that still takes the worse price.
@@ -164,7 +169,7 @@ aFirstFillIsPricedFromTheFirstAllottingPeriod = script do
   Right env <- rollAt env oracle 1.0 []
   Right env <- rollAt env oracle 1.1 [(1, 1.0)]
   Right tree <- fillTree env [req]
-  reported tree === [Withdrew with assets = 109.9999999999; shares = 100.0; fromRequest = Some (RequestRef 1 "r1")]
+  reported tree === [Withdrew with assets = 109.9999999999; shares = 100.0; fromRequest = Some (RequestRef 0 "r1")]
 
   (env, oracle) <- setupOracle
   _ <- holdingOf env.custodian env.usd.admin (usdId env) 10.0
@@ -172,7 +177,7 @@ aFirstFillIsPricedFromTheFirstAllottingPeriod = script do
   Right env <- rollAt env oracle 1.0 [(1, 1.0)]
   Right env <- rollAt env oracle 1.1 [(1, 1.0)]
   Right tree <- fillTree env [req]
-  reported tree === [Withdrew with assets = 100.0; shares = 100.0; fromRequest = Some (RequestRef 1 "r1")]
+  reported tree === [Withdrew with assets = 100.0; shares = 100.0; fromRequest = Some (RequestRef 0 "r1")]
 
 -- | A vault priced from its pool can always pay, so it takes no allotments.
 poolPricedVaultTakesNoAllotments : Script ()
@@ -183,7 +188,7 @@ poolPricedVaultTakesNoAllotments = script do
   flows <- query @PeriodFlow env.registrar
   pool <- query @Token env.custodian
   now <- getTime
-  failsWith "Template precondition violated" =<< trySubmit (actAs env.registrar <> readAs env.custodian) do
+  failsWith "allotments name earlier periods once each" =<< trySubmit (actAs env.registrar <> readAs env.custodian) do
     exerciseCmd closed R.ClosedQueuedRedeemPeriod_Open with
       flowCids = map fst flows
       evidence = PoolHoldings [toInterfaceContractId cid | (cid, t) <- pool, t.holding.instrumentId == usdId env]
@@ -195,7 +200,7 @@ allotmentsAreChecked : Script ()
 allotmentsAreChecked = script do
   (env, oracle) <- setupOracle
   forA_ [[(1, 0.0)], [(1, 1.0000000001)], [(2, 0.5)], [(1, 0.5), (1, 0.5)]] $ \bad -> do
-    failsWith "Template precondition violated" =<< rollAt env oracle 1.0 bad
+    failsWith "allotments name earlier periods once each" =<< rollAt env oracle 1.0 bad
     Some closed <- (fmap fst . headOf) <$> query @R.ClosedQueuedRedeemPeriod env.registrar
     submit env.registrar (exerciseCmd closed R.ClosedQueuedRedeemPeriod_Reopen)
   Right _ <- rollAt env oracle 1.0 [(1, 1.0)]
@@ -219,9 +224,9 @@ requestIsFilledAtMostOnceAPeriod = script do
 pendingCountsTheHeldRest : Script ()
 pendingCountsTheHeldRest = script do
   (env, _, rest) <- partlyFilled
-  pending env 1 env.alice [rest.requestCid] >>= (=== 60.0)
+  pending env 0 env.alice [rest.requestCid] >>= (=== 60.0)
   passTime (window + days 1)
-  pending env 1 env.alice [rest.requestCid] >>= (=== 60.0)
+  pending env 0 env.alice [rest.requestCid] >>= (=== 60.0)
 
 -- | The owner takes back the held rest once the request's deadline has passed, and the request ends, reported as
 -- closed; before it, the rest is still the executors' to fill.
@@ -231,7 +236,7 @@ ownerReclaimsTheHeldRest = script do
   failsWith "the rest is reclaimed only after the request's deadline" =<< reclaimAs env env.alice rest
   passTime (window + days 1)
   Right tree <- reclaimAs env env.alice rest
-  reported tree === [RequestClosed with request = RequestRef 1 "r1"; amount = 60.0; reason = CR_Cancelled]
+  reported tree === [RequestClosed with request = RequestRef 0 "r1"; amount = 60.0; reason = CR_Cancelled]
   unlocked env (sharesId env) env.alice >>= (=== 60.0)
   heldShares env >>= (=== []) . map snd
   query @R.QueuedRedeemRequest env.alice >>= (=== []) . map snd
@@ -269,7 +274,7 @@ reclaimNamesThisVault = script do
   foreign <- submit mallory do
     createCmd vault with vaultRegistrar = mallory; custodian = basicAccount mallory; vaultId = "queued-redeem-1"
                          shareInstrument = vault.shareInstrument with admin = mallory
-                         pricing = OraclePricing with oracle = env.registrar; latest = None; maxAge = days 1
+                         pricing = OraclePricing with oracle = env.registrar; maxAge = days 1
                          executors = [env.registrar]
   forA_ [(sibling, env.registrar, "vault.vaultId"), (foreign, mallory, "vault.vaultRegistrar")] $ \(other, keeper, reason) -> do
     d <- queryDisclosure keeper other

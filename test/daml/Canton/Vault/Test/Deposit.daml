@@ -12,6 +12,7 @@ import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Reference.V1
 import Canton.Vault.Reference.Share
 import Canton.Vault.Test.MockToken
+import Canton.Vault.Test.Prices
 import Canton.Vault.Test.Reports
 
 import Splice.Api.Token.MetadataV1
@@ -26,6 +27,7 @@ data Fixture = Fixture with
   alice : Party
   vaultCid : ContractId Vault
   vaultTemplateCid : ContractId ReferenceVault
+  priceCid : ContractId ReferencePrice
   registryCid : ContractId V2.TransferFactory
   registryTemplateCid : ContractId MockRegistry
   underlying : V2.InstrumentId
@@ -74,23 +76,21 @@ setupVaultLimited limits depositFeeBps redeemFeeBps vaultAccrual cap = do
       custodian = basicAccount custodian
       underlyingInstrument = underlying
       shareInstrument = shares
-      totalShares = 0.0
-      totalAssets = 0.0
-      accrual = vaultAccrual
       depositFeeBps
       redeemFeeBps
-      rateValidFrom = now
-      rateValidUntil = addRelTime now (hours 1)
       depositCap = cap
       paused = False
       underlyingTransferFactory = toInterfaceContractId registryTemplateCid
       pricing = PoolPricing
       priceLimits = limits
+  priceCid <- submit (actAs [registrar, custodian]) do
+    createCmd (firstPrice "reference-1" registrar custodian [] 0.0 0.0 vaultAccrual now (addRelTime now (hours 1)))
 
   pure Fixture with
     registrar; custodian; underlyingAdmin; alice
     vaultCid = toInterfaceContractId vaultTemplateCid
     vaultTemplateCid
+    priceCid
     registryCid = toInterfaceContractId registryTemplateCid
     registryTemplateCid
     underlying; shares
@@ -103,19 +103,27 @@ repin f factory factoryD = do
     exerciseCmd f.vaultTemplateCid ReferenceVault_SetTransferFactory with factory
   pure f with vaultTemplateCid; vaultCid = toInterfaceContractId vaultTemplateCid; registryCid = factory
 
--- | End the vault's period, so the next can be opened from its final flows.
 -- | Closes the period a second after it was last moved on, as some time always passes on a ledger.
-closePeriod : Fixture -> ContractId ReferenceVault -> Script (ContractId ClosedPeriod)
-closePeriod f vaultCid = do
+closePeriod : Fixture -> ContractId ReferencePrice -> Script (ContractId ClosedPeriod)
+closePeriod f priceCid = do
   passTime (seconds 1)
-  submit f.registrar (exerciseCmd vaultCid ReferenceVault_ClosePeriod)
+  submit f.registrar (exerciseCmd f.vaultTemplateCid ReferenceVault_ClosePeriod with priceCid)
+
+-- | The fixture's vault at the price given.
+pricedAt : Fixture -> ContractId ReferencePrice -> Fixture
+pricedAt f priceCid = f with priceCid
+
+-- | The fixture with the vault replaced, as a change of its settings replaces it.
+withVault : Fixture -> ContractId ReferenceVault -> Fixture
+withVault f vaultTemplateCid = f with vaultTemplateCid; vaultCid = toInterfaceContractId vaultTemplateCid
 
 vaultDisclosure : Fixture -> Script [Disclosure]
 vaultDisclosure f = do
   vault <- queryDisclosure f.registrar f.vaultTemplateCid
+  price <- queryDisclosure f.registrar f.priceCid
   registry <- queryDisclosure f.underlyingAdmin f.registryTemplateCid
-  case (vault, registry) of
-    (Some v, Some r) -> pure [v, r]
+  case (vault, price, registry) of
+    (Some v, Some p, Some r) -> pure [v, p, r]
     _ -> abort "disclosures not available"
 
 fund : Fixture -> Party -> Decimal -> Script (ContractId V2.Holding)
@@ -161,6 +169,7 @@ firstDepositMintsAtPar = script do
   disclosures <- vaultDisclosure f
   result <- submit (actAs f.alice <> discloseMany disclosures) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice
       assets = 100.0
       receiver = basicAccount f.alice
@@ -183,6 +192,7 @@ slippageLimitIsEnforced = script do
   disclosures <- vaultDisclosure f
   submitMustFail (actAs f.alice <> discloseMany disclosures) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice
       assets = 100.0
       receiver = basicAccount f.alice
@@ -198,6 +208,7 @@ redeemReturnsUnderlying = script do
   disclosures <- vaultDisclosure f
   depositResult <- submit (actAs f.alice <> discloseMany disclosures) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice
       assets = 100.0
       receiver = basicAccount f.alice
@@ -217,6 +228,7 @@ redeemReturnsUnderlying = script do
 
   redeemResult <- submit (actAs f.alice <> discloseMany (disclosures <> poolDisclosures)) do
     exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId f.priceCid
       shares = 100.0
       owner = basicAccount f.alice
       receiver = basicAccount f.alice
@@ -238,6 +250,7 @@ redeemRequiresTheOwner = script do
 
   depositResult <- submit (actAs f.alice <> discloseMany disclosures) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice
       assets = 100.0
       receiver = basicAccount f.alice
@@ -259,6 +272,7 @@ redeemRequiresTheOwner = script do
 
   submitMustFail (actAs mallory <> discloseMany (disclosures <> poolDisclosures <> shareDisclosures)) do
     exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId f.priceCid
       shares = 100.0
       owner = basicAccount f.alice
       receiver = basicAccount mallory
@@ -280,6 +294,7 @@ periodRollCarriesTotals = script do
 
   aliceResult <- submit (actAs f.alice <> discloseMany disclosures) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice
       assets = 100.0
       receiver = basicAccount f.alice
@@ -289,6 +304,7 @@ periodRollCarriesTotals = script do
 
   bobResult <- submit (actAs bob <> discloseMany disclosures) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount bob
       assets = 100.0
       receiver = basicAccount bob
@@ -312,7 +328,7 @@ periodRollCarriesTotals = script do
       None -> abort "pool holding disclosure not available"
 
   now <- getTime
-  closed10 <- closePeriod f f.vaultTemplateCid
+  closed10 <- closePeriod f f.priceCid
   rolledCid <- submit (actAs f.registrar <> discloseMany poolDisclosures) do
     exerciseCmd closed10 ClosedPeriod_Open with
       flowCids = map fst flows
@@ -335,6 +351,7 @@ rollRejectsWrongInstrument = script do
 
   _ <- submit (actAs f.alice <> discloseMany disclosures) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice
       assets = 100.0
       receiver = basicAccount f.alice
@@ -355,7 +372,7 @@ rollRejectsWrongInstrument = script do
 
   flows <- query @PeriodFlow f.registrar
   now <- getTime
-  closed11 <- closePeriod f f.vaultTemplateCid
+  closed11 <- closePeriod f f.priceCid
   submitMustFail (actAs f.registrar <> discloseMany poolDisclosures) do
     exerciseCmd closed11 ClosedPeriod_Open with
       flowCids = map fst flows
@@ -381,6 +398,7 @@ providerCanDepositForOwner = script do
 
   tree <- submitTree (actAs [f.alice, provider] <> discloseMany disclosures) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = account
       assets = 100.0
       receiver = basicAccount f.alice
@@ -410,6 +428,7 @@ actorsMustMatchTheFundingAccount = script do
 
   Left refused <- trySubmit (actAs [f.alice, provider] <> discloseMany disclosures) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = account
       assets = 100.0
       receiver = basicAccount f.alice
@@ -430,6 +449,7 @@ maxRedeemCountsOnlyTheParty = script do
 
   aliceResult <- submit (actAs f.alice <> discloseMany disclosures) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice
       assets = 100.0
       receiver = basicAccount f.alice
@@ -439,6 +459,7 @@ maxRedeemCountsOnlyTheParty = script do
 
   _ <- submit (actAs bob <> discloseMany disclosures) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount bob
       assets = 900.0
       receiver = basicAccount bob
@@ -452,6 +473,7 @@ maxRedeemCountsOnlyTheParty = script do
   limit <- submit f.registrar do
     createAndExerciseCmd (MaxRedeemProbe with caller = f.registrar) (Probe_Run with
       vaultCid = f.vaultCid
+      priceCid = toInterfaceContractId f.priceCid
       party = f.alice
       extraArgs = redeemArgs f [] aliceShares)
 
@@ -466,6 +488,7 @@ maxRedeemWithoutEvidenceIsZero = script do
 
   _ <- submit (actAs f.alice <> discloseMany disclosures) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice
       assets = 100.0
       receiver = basicAccount f.alice
@@ -476,6 +499,7 @@ maxRedeemWithoutEvidenceIsZero = script do
   limit <- submit f.registrar do
     createAndExerciseCmd (MaxRedeemProbe with caller = f.registrar) (Probe_Run with
       vaultCid = f.vaultCid
+      priceCid = toInterfaceContractId f.priceCid
       party = f.alice
       extraArgs = redeemArgs f [] [])
 

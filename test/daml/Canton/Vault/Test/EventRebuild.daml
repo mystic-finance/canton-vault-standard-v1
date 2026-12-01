@@ -112,7 +112,7 @@ depositPendingRebuildsFromEvents = script do
   depositsAgree ready events''' rid [] 0.0
 
   (later, r4, bound4) <- fundedDeposit ready "r4" 30.0
-  later === rid + 1
+  later === rid
   let everything = events''' <> bound4
       deadline = head [d | DepositRequested _ _ d <- bound4]
   setTime (addRelTime deadline (microseconds (-1)))

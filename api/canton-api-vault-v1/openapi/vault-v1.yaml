@@ -49,10 +49,10 @@ paths:
     get:
       operationId: "getVault"
       description: |
-        Get a vault's views and the contract to disclose when exercising its
-        choices. The vault contract changes at the latest when a new price is
-        published, so clients fetch it again rather than cache it past
-        `rateValidUntil`.
+        Get a vault's views and the contracts to disclose when exercising its
+        choices: the vault, and its current price. The price contract changes
+        each period, so clients fetch it again rather than cache it past its
+        `validUntil`; the vault contract changes only with its settings.
       parameters:
         - name: vaultId
           in: path
@@ -176,6 +176,17 @@ components:
             encodes it; absent if redemptions are instant.
         disclosedContract:
           $ref: "#/components/schemas/DisclosedContract"
+        priceView:
+          type: object
+          description: |
+            The vault's current `VaultPriceView`, as the Daml JSON API encodes
+            it; absent while no price is valid.
+        priceDisclosedContract:
+          description: |
+            The current price contract, to disclose with every read and instant
+            action; absent while no price is valid.
+          allOf:
+            - $ref: "#/components/schemas/DisclosedContract"
         paused:
           description: |
             Indicates whether the vault is currently paused: some or all of its

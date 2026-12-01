@@ -51,6 +51,8 @@ template VaultCommand
     choice VaultCommand_Execute : VaultActionResult
       with
         vaultCid : ContractId ReferenceVault
+        priceCid : ContractId VaultPrice
+          -- ^ The price of the period open when the command runs.
         extraArgs : ExtraArgs
       controller executor
       do
@@ -61,10 +63,10 @@ template VaultCommand
         require' ("vault.vaultRegistrar", vault.vaultRegistrar) isEqualR ("vaultRegistrar", vaultRegistrar)
         let cid : ContractId Vault = toInterfaceContractId vaultCid
         case action of
-          DepositCommand{..} -> exercise cid Vault_Deposit with assets; sender; receiver; minSharesOut; actors; extraArgs
-          MintCommand{..} -> exercise cid Vault_Mint with shares; sender; receiver; maxAssetsIn; actors; extraArgs
-          WithdrawCommand{..} -> exercise cid Vault_Withdraw with assets; owner; receiver; maxSharesIn; actors; extraArgs
-          RedeemCommand{..} -> exercise cid Vault_Redeem with shares; owner; receiver; minAssetsOut; actors; extraArgs
+          DepositCommand{..} -> exercise cid Vault_Deposit with priceCid; assets; sender; receiver; minSharesOut; actors; extraArgs
+          MintCommand{..} -> exercise cid Vault_Mint with priceCid; shares; sender; receiver; maxAssetsIn; actors; extraArgs
+          WithdrawCommand{..} -> exercise cid Vault_Withdraw with priceCid; assets; owner; receiver; maxSharesIn; actors; extraArgs
+          RedeemCommand{..} -> exercise cid Vault_Redeem with priceCid; shares; owner; receiver; minAssetsOut; actors; extraArgs
 
     choice VaultCommand_Cancel : ()
       with

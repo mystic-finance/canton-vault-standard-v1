@@ -16,9 +16,9 @@ import Splice.Testing.Tokens.TestTokenV2.AccountConfig (accountConfigsContextKey
 import Splice.Testing.Tokens.TestTokenV2.Holding (Token(..))
 import Splice.Testing.Tokens.TestTokenV2.Util (tokenRulesContextKey)
 
-import Canton.Api.Vault.V1 (Vault)
+import Canton.Api.Vault.V1 (Vault, VaultPrice)
 import Canton.Vault.Testing.V1.Harness
-import Canton.Vault.Testing.V1.Read (refusedFor)
+import Canton.Vault.Testing.V1.Read (Method(..), noArgs, readVault, refusedFor, tryReadAt)
 import Canton.Vault.Testing.V1.Suite (conformance)
 import Canton.Vault.Testing.Minimal.Vault
 
@@ -67,6 +67,7 @@ deployMinimal = do
   pure Deployment with
     reader = registrar
     vault = toInterfaceContractId @Vault <$> current
+    price = toInterfaceContractId @VaultPrice <$> current
     fund = \party amount -> mint party underlying amount
     entry = \account -> do
       funds <- owned underlying account
@@ -83,8 +84,10 @@ deployMinimal = do
         disclosures = vd :: rulesD :: map snd held <> map snd paying
     nextPeriod = do
       cid <- current
+      Some v <- queryContractId registrar cid
       t <- getTime
-      _ <- submit registrar (exerciseCmd cid MinimalVault_Roll with until = addRelTime t (hours 1))
+      when (t < v.validUntil) (setTime v.validUntil)
+      _ <- submit registrar (exerciseCmd cid MinimalVault_Roll with until = addRelTime (max t v.validUntil) (hours 1))
       pure []
     changeValue = Some $ \factor -> do
       held <- query @Token custodian
@@ -140,3 +143,16 @@ aCustodianAccountWithNoOwnerIsRefused = do
       shares = InstrumentId with admin = registrar; id = "minimal-1"
       transferFactory = toInterfaceContractId rules; totalShares = 0.0; totalAssets = 0.0
       validFrom = now; validUntil = addRelTime now (hours 1); growthPerSecond = 0.0
+
+-- | The vault prices nothing at another vault's price, even one under its own registrar that it can read.
+anotherVaultsPriceIsRefused : Script ()
+anotherVaultsPriceIsRefused = do
+  d <- deployMinimal
+  cid <- d.vault
+  Some v <- queryContractId d.reader (fromInterfaceContractId @MinimalVault cid)
+  sibling <- submit (actAs (v.registrar :: optionalToList v.custodian.owner)) do
+    createCmd v with vaultId = "minimal-2"; shares = v.shares with id = "minimal-2"
+  refusedFor "a read at another vault's price" "the price is another vault's" =<<
+    tryReadAt d (toInterfaceContractId sibling) (ConvertToShares 1.0) noArgs
+  _ <- readVault d (ConvertToShares 1.0) noArgs
+  pure ()

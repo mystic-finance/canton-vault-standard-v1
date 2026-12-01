@@ -17,6 +17,7 @@ import Canton.Vault.Test.Attested (ConvertProbe(..), ConvertProbe_Convert(..))
 import Canton.Vault.Test.Deposit
 import Canton.Vault.Test.Limits (failsWith)
 import Canton.Vault.Test.MockToken
+import Canton.Vault.Test.Prices
 
 import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.HoldingV2 qualified as V2
@@ -39,9 +40,10 @@ template PositionPrice
       controller vaultRegistrar
       do pure this
 
--- | Shares of another vault the custodian holds.
+-- | Shares of another vault the custodian holds, and that vault's price.
 data VaultPosition = VaultPosition with
     vaultCid : ContractId Vault
+    priceCid : ContractId VaultPrice
     holdingCids : [ContractId ShareHolding]
   deriving (Eq, Show, Serializable)
 
@@ -50,13 +52,11 @@ template MixedVault
   with
     vault : ReferenceVault
       -- ^ Priced by an oracle, so exits are capped by the pool named.
-    prices : [PriceInput]
-      -- ^ The outside prices the current totals rest on.
   where
     signatory vault.vaultRegistrar, custodianOwner vault.custodian
 
     interface instance Vault for MixedVault where
-      view = let v = view (inner this) in v with rate = (v.rate with inputs = prices)
+      view = view (inner this)
       convertToShares = convertToShares (inner this)
       convertToAssets = convertToAssets (inner this)
       maxDeposit = maxDeposit (inner this)
@@ -78,12 +78,13 @@ template MixedVault
       vault_withdrawImpl = vault_withdrawImpl (inner this)
       vault_redeemImpl = vault_redeemImpl (inner this)
       vault_publicFetchImpl _self _arg = pure (view (toInterface @Vault this))
-      vault_publicConvertToAssetsImpl _self arg = convertToAssets (toInterface @Vault this) arg.shares
+      vault_publicConvertToAssetsImpl _self arg = convertToAssets (toInterface @Vault this) arg.priceCid arg.shares
 
-    choice MixedVault_Roll : ContractId MixedVault
+    nonconsuming choice MixedVault_Roll : ContractId ReferencePrice
       -- ^ Open the next period at the pool, plus the other vaults' shares at their own price, plus every priced
-      -- position.
+      -- position; the price names the outside prices it rests on.
       with
+        priceCid : ContractId ReferencePrice
         flowCids : [ContractId PeriodFlow]
         poolHoldingCids : [ContractId V2.Holding]
         vaultPositions : [VaultPosition]
@@ -92,6 +93,9 @@ template MixedVault
       controller vault.vaultRegistrar
       do
         now <- getTime
+        price <- fetch priceCid
+        requireOwnPrice vault.vaultRegistrar vault.vaultId price
+        archive priceCid
         flows <- forA flowCids $ \cid -> do
           flow <- fetch cid
           require "the flow is this vault's" (flow.vaultId == vault.vaultId)
@@ -104,15 +108,18 @@ template MixedVault
           require "the price is for this vault" (p.vaultRegistrar == vault.vaultRegistrar)
           require "the price is not from the future" (p.effectiveAt <= now)
         require "each position is priced once" (length (dedup (map (.position) priced)) == length priced)
-        create this with
-          vault = vault with
-            totalShares = vault.totalShares + sum (map (.sharesDelta) flows)
-            totalAssets = pool + sum held + sum (map (.value) priced)
-            rateValidFrom = now
-            rateValidUntil = validUntil
-          prices =
-            [ PriceInput with authority = p.authority; subject = p.position; effectiveAt = p.effectiveAt; attestationId = p.attestationId
-            | p <- priced ]
+        create price with
+          epoch = price.epoch + 1
+          totalShares = price.totalShares + sum (map (.sharesDelta) flows)
+          totalAssets = pool + sum held + sum (map (.value) priced)
+          rate = price.rate with
+            asOf = now
+            inputs =
+              [ PriceInput with authority = p.authority; subject = p.position; effectiveAt = p.effectiveAt; attestationId = p.attestationId
+              | p <- priced ]
+          validFrom = now
+          validUntil
+          previousValidFrom = Some price.validFrom
 
 inner : MixedVault -> Vault
 inner = toInterface . (.vault)
@@ -128,7 +135,8 @@ worth custodian position = do
     require "the holding is the custodian's" (holding.account == custodian)
     require "the holding is unlocked" (holding.lock == None)
     pure holding.amount
-  exercise position.vaultCid Vault_PublicConvertToAssets with shares = sum amounts; actors = custodianOwner custodian
+  exercise position.vaultCid Vault_PublicConvertToAssets with
+    priceCid = position.priceCid; shares = sum amounts; actors = custodianOwner custodian
 
 -- | Reads a vault's maxRedeem with the authority of every party it needs.
 template ExitProbe
@@ -136,11 +144,11 @@ template ExitProbe
   where
     signatory readers
     choice ExitProbe_MaxRedeem : Decimal
-      with vaultCid : ContractId Vault; party : Party; extraArgs : ExtraArgs
+      with vaultCid : ContractId Vault; priceCid : ContractId VaultPrice; party : Party; extraArgs : ExtraArgs
       controller readers
       do
         vault <- fetch vaultCid
-        maxRedeem vault (basicAccount party) extraArgs
+        maxRedeem vault priceCid (basicAccount party) extraArgs
 
 -- Fixture
 -----------
@@ -148,7 +156,9 @@ template ExitProbe
 data Mixed = Mixed with
     f : Fixture
     vaultCid : ContractId MixedVault
+    priceCid : ContractId ReferencePrice
     otherCid : ContractId ReferenceVault
+    otherPriceCid : ContractId ReferencePrice
     otherRegistrar : Party
     otherCustodian : Party
     desk : Party
@@ -166,20 +176,21 @@ setupMixed = do
   Some ref <- queryContractId f.registrar f.vaultTemplateCid
   vaultCid <- submit (actAs [f.registrar, f.custodian]) $
     archiveCmd f.vaultTemplateCid *> createCmd MixedVault with
-      vault = ref with pricing = OraclePricing with oracle = desk; latest = None; maxAge = days 1
-      prices = []
+      vault = ref with pricing = OraclePricing with oracle = desk; maxAge = days 1
   now <- getTime
   otherCid <- submit (actAs [otherRegistrar, otherCustodian]) $ createCmd ref with
     vaultId = "other-1"; vaultRegistrar = otherRegistrar; custodian = basicAccount otherCustodian
     shareInstrument = V2.InstrumentId with admin = otherRegistrar; id = "other-1"
-    rateValidFrom = now; rateValidUntil = addRelTime now (hours 1)
-  let m = Mixed with f; vaultCid; otherCid; otherRegistrar; otherCustodian; desk; venue
+  otherPriceCid <- submit (actAs [otherRegistrar, otherCustodian]) do
+    createCmd (firstPrice "other-1" otherRegistrar otherCustodian [] 0.0 0.0 None now (addRelTime now (hours 1)))
+  let m = Mixed with f; vaultCid; priceCid = f.priceCid; otherCid; otherPriceCid; otherRegistrar; otherCustodian; desk; venue
   _ <- depositInto m f.alice 1000.0
 
   [(pooled, _)] <- query @MockHolding f.custodian
   otherDs <- otherDisclosures m
   _ <- submit (actAs f.custodian <> discloseMany otherDs) do
     exerciseCmd (toInterfaceContractId otherCid : ContractId Vault) Vault_Deposit with
+      priceCid = toInterfaceContractId otherPriceCid
       sender = basicAccount f.custodian
       assets = 200.0; receiver = basicAccount f.custodian; minSharesOut = None; actors = [f.custodian]
       extraArgs = depositArgs f [toInterfaceContractId pooled]
@@ -190,23 +201,24 @@ setupMixed = do
   pure m
 
 -- | The other vault earns 10 on its 200, and opens its next period at 210.
-rollOther : Mixed -> Script (ContractId ReferenceVault)
+rollOther : Mixed -> Script Mixed
 rollOther m = do
   _ <- fund m.f m.otherCustodian 10.0
   flows <- query @PeriodFlow m.otherRegistrar
   pool <- query @MockHolding m.otherCustodian
   passTime (seconds 1)
   now <- getTime
-  closed <- submit m.otherRegistrar (exerciseCmd m.otherCid ReferenceVault_ClosePeriod)
-  submit (actAs [m.otherRegistrar, m.otherCustodian]) do
+  closed <- submit m.otherRegistrar (exerciseCmd m.otherCid ReferenceVault_ClosePeriod with priceCid = m.otherPriceCid)
+  otherPriceCid <- submit (actAs [m.otherRegistrar, m.otherCustodian]) do
     exerciseCmd closed ClosedPeriod_Open with
       flowCids = map fst flows
       evidence = PoolHoldings (map (toInterfaceContractId . fst) pool)
       validUntil = addRelTime now (hours 2)
+  pure m with otherPriceCid
 
 -- | The desk prices its loan at 303 and the venue its position at 198; the mixed vault opens its next period.
-rollMixed : Mixed -> ContractId ReferenceVault -> Script (ContractId MixedVault)
-rollMixed m otherCid = do
+rollMixed : Mixed -> Script Mixed
+rollMixed m = do
   now <- getTime
   loan <- submit m.desk $ createCmd PositionPrice with
     authority = m.desk; vaultRegistrar = m.f.registrar; position = "loan-1"; value = 303.0
@@ -217,33 +229,40 @@ rollMixed m otherCid = do
   flows <- query @PeriodFlow m.f.registrar
   pool <- query @MockHolding m.f.custodian
   otherShares <- query @ShareHolding m.f.custodian
-  Some otherD <- queryDisclosure m.otherRegistrar otherCid
-  submit (actAs [m.f.registrar, m.f.custodian] <> discloseMany [otherD]) do
+  Some otherD <- queryDisclosure m.otherRegistrar m.otherCid
+  Some otherPriceD <- queryDisclosure m.otherRegistrar m.otherPriceCid
+  priceCid <- submit (actAs [m.f.registrar, m.f.custodian] <> discloseMany [otherD, otherPriceD]) do
     exerciseCmd m.vaultCid MixedVault_Roll with
-      flowCids = map fst flows
+      priceCid = m.priceCid
+      flowCids = [cid | (cid, flow) <- flows, flow.vaultId == m.f.shares.id]
       poolHoldingCids = map (toInterfaceContractId . fst) pool
-      vaultPositions = [VaultPosition with vaultCid = toInterfaceContractId otherCid; holdingCids = map fst otherShares]
+      vaultPositions = [VaultPosition with
+        vaultCid = toInterfaceContractId m.otherCid; priceCid = toInterfaceContractId m.otherPriceCid; holdingCids = map fst otherShares]
       priceCids = [loan, basis]
       validUntil = addRelTime now (hours 2)
+  pure m with priceCid
 
-mixedDisclosures : Mixed -> ContractId MixedVault -> Script [Disclosure]
-mixedDisclosures m vaultCid = do
-  Some v <- queryDisclosure m.f.registrar vaultCid
+mixedDisclosures : Mixed -> Script [Disclosure]
+mixedDisclosures m = do
+  Some v <- queryDisclosure m.f.registrar m.vaultCid
+  Some p <- queryDisclosure m.f.registrar m.priceCid
   Some r <- queryDisclosure m.f.underlyingAdmin m.f.registryTemplateCid
-  pure [v, r]
+  pure [v, p, r]
 
 otherDisclosures : Mixed -> Script [Disclosure]
 otherDisclosures m = do
   Some v <- queryDisclosure m.otherRegistrar m.otherCid
+  Some p <- queryDisclosure m.otherRegistrar m.otherPriceCid
   Some r <- queryDisclosure m.f.underlyingAdmin m.f.registryTemplateCid
-  pure [v, r]
+  pure [v, p, r]
 
 depositInto : Mixed -> Party -> Decimal -> Script VaultActionResult
 depositInto m party amount = do
   funds <- fund m.f party amount
-  ds <- mixedDisclosures m m.vaultCid
+  ds <- mixedDisclosures m
   submit (actAs party <> discloseMany ds) do
     exerciseCmd (toInterfaceContractId m.vaultCid : ContractId Vault) Vault_Deposit with
+      priceCid = toInterfaceContractId m.priceCid
       sender = basicAccount party
       assets = amount; receiver = basicAccount party; minSharesOut = None; actors = [party]
       extraArgs = depositArgs m.f [funds]
@@ -255,21 +274,24 @@ exitArgs m = do
   pool <- query @MockHolding m.f.custodian
   pure (redeemArgs m.f (map (toInterfaceContractId . fst) pool) (map fst held))
 
-redeemFromMixed : Mixed -> ContractId MixedVault -> Decimal -> Script (Either SubmitError VaultActionResult)
-redeemFromMixed m vaultCid shares = do
+redeemFromMixed : Mixed -> Decimal -> Script (Either SubmitError VaultActionResult)
+redeemFromMixed m shares = do
   args <- exitArgs m
-  ds <- mixedDisclosures m vaultCid
+  ds <- mixedDisclosures m
   pool <- query @MockHolding m.f.custodian
   poolDs <- forA pool $ \(cid, _) -> fromSome <$> queryDisclosure m.f.custodian cid
   trySubmit (actAs m.f.alice <> discloseMany (ds <> poolDs)) do
-    exerciseCmd (toInterfaceContractId vaultCid : ContractId Vault) Vault_Redeem with
+    exerciseCmd (toInterfaceContractId m.vaultCid : ContractId Vault) Vault_Redeem with
+      priceCid = toInterfaceContractId m.priceCid
       shares; owner = basicAccount m.f.alice; receiver = basicAccount m.f.alice; minAssetsOut = None; actors = [m.f.alice]
       extraArgs = args
 
-viewOf : Mixed -> ContractId MixedVault -> Script VaultView
-viewOf m vaultCid = do
-  Some vault <- queryContractId m.f.registrar vaultCid
-  pure (view (toInterface @Vault vault))
+-- | The vault's view and its price's.
+viewsOf : Mixed -> Script (VaultView, VaultPriceView)
+viewsOf m = do
+  Some vault <- queryContractId m.f.registrar m.vaultCid
+  Some price <- queryContractId m.f.registrar m.priceCid
+  pure (view (toInterface @Vault vault), view (toInterface @VaultPrice price))
 
 -- Tests
 ---------
@@ -279,49 +301,49 @@ viewOf m vaultCid = do
 mixedVaultCountsEveryStrategy : Script ()
 mixedVaultCountsEveryStrategy = script do
   m <- setupMixed
-  other <- rollOther m
-  Some otherVault <- queryContractId m.otherRegistrar other
+  m <- rollOther m
+  Some otherVault <- queryContractId m.otherRegistrar m.otherCid
+  Some otherPrice <- queryContractId m.otherRegistrar m.otherPriceCid
   let o = view (toInterface @Vault otherVault)
-      otherWorth = mulDivDown 200.0 (o.totalAssets + o.virtualAssets) (o.totalShares + o.virtualShares)
+      op = view (toInterface @VaultPrice otherPrice)
+      otherWorth = mulDivDown 200.0 (op.totalAssets + o.virtualAssets) (op.totalShares + o.virtualShares)
   assertMsg "the other vault's shares earned" (otherWorth > 200.0)
   t <- getTime
-  rolled <- rollMixed m other
-  v <- viewOf m rolled
-  v.totalAssets === 300.0 + otherWorth + 303.0 + 198.0
-  v.totalShares === 1000.0
+  m <- rollMixed m
+  (v, p) <- viewsOf m
+  p.totalAssets === 300.0 + otherWorth + 303.0 + 198.0
+  p.totalShares === 1000.0
   (v.virtualShares, v.virtualAssets) === (virtualOffset, virtualOffset)
-  v.rate.inputs ===
+  p.rate.inputs ===
     [ PriceInput with authority = m.desk; subject = "loan-1"; effectiveAt = t; attestationId = "desk-7"
     , PriceInput with authority = m.venue; subject = "basis-1"; effectiveAt = t; attestationId = "venue-3" ]
 
--- | A wallet pricing the mixed vault from its view gets what the vault computes on-ledger, and a deposit mints at
+-- | A wallet pricing the mixed vault from its views gets what the vault computes on-ledger, and a deposit mints at
 -- that price.
 mixedVaultPricesAsItsView : Script ()
 mixedVaultPricesAsItsView = script do
-  m <- setupMixed
-  rolled <- rollMixed m =<< rollOther m
-  v <- viewOf m rolled
+  m <- rollMixed =<< rollOther =<< setupMixed
+  (v, p) <- viewsOf m
   forA_ [1.0, 33.3333333333, 1000.0] $ \x -> do
     (onAssets, onShares) <- submit m.f.registrar do
       createAndExerciseCmd (ConvertProbe with registrar = m.f.registrar) ConvertProbe_Convert with
-        vaultCid = toInterfaceContractId rolled; shares = x; assets = x
-    (onAssets, onShares) === (mulDivDown x (v.totalAssets + v.virtualAssets) (v.totalShares + v.virtualShares), mulDivDown x (v.totalShares + v.virtualShares) (v.totalAssets + v.virtualAssets))
-  minted <- depositInto (m with vaultCid = rolled) m.f.alice 100.0
-  minted.shares === mulDivDown 100.0 (v.totalShares + v.virtualShares) (v.totalAssets + v.virtualAssets)
+        vaultCid = toInterfaceContractId m.vaultCid; priceCid = toInterfaceContractId m.priceCid; shares = x; assets = x
+    (onAssets, onShares) === (mulDivDown x (p.totalAssets + v.virtualAssets) (p.totalShares + v.virtualShares), mulDivDown x (p.totalShares + v.virtualShares) (p.totalAssets + v.virtualAssets))
+  minted <- depositInto m m.f.alice 100.0
+  minted.shares === mulDivDown 100.0 (p.totalShares + v.virtualShares) (p.totalAssets + v.virtualAssets)
 
 -- | Exits are paid from the pool alone: the most Alice may redeem is what the pool covers, which she can redeem, and
 -- no more.
 mixedVaultPaysExitsFromItsPool : Script ()
 mixedVaultPaysExitsFromItsPool = script do
-  m <- setupMixed
-  rolled <- rollMixed m =<< rollOther m
-  v <- viewOf m rolled
+  m <- rollMixed =<< rollOther =<< setupMixed
+  (v, p) <- viewsOf m
   args <- exitArgs m
   most <- submit (actAs [m.f.registrar, m.f.custodian]) do
     createAndExerciseCmd (ExitProbe with readers = [m.f.registrar, m.f.custodian]) ExitProbe_MaxRedeem with
-      vaultCid = toInterfaceContractId rolled; party = m.f.alice; extraArgs = args
+      vaultCid = toInterfaceContractId m.vaultCid; priceCid = toInterfaceContractId m.priceCid; party = m.f.alice; extraArgs = args
   assertMsg "the pool caps the exit below Alice's shares" (most < 1000.0)
-  assertMsg "the pool covers the most" (mulDivDown most (v.totalAssets + v.virtualAssets) (v.totalShares + v.virtualShares) <= 300.0)
-  Right paid <- redeemFromMixed m rolled most
-  paid.assets === mulDivDown most (v.totalAssets + v.virtualAssets) (v.totalShares + v.virtualShares)
-  failsWith "'available' is less than 'transfer.amount'" =<< redeemFromMixed m rolled 1.0
+  assertMsg "the pool covers the most" (mulDivDown most (p.totalAssets + v.virtualAssets) (p.totalShares + v.virtualShares) <= 300.0)
+  Right paid <- redeemFromMixed m most
+  paid.assets === mulDivDown most (p.totalAssets + v.virtualAssets) (p.totalShares + v.virtualShares)
+  failsWith "'available' is less than 'transfer.amount'" =<< redeemFromMixed m 1.0

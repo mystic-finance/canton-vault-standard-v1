@@ -1,0 +1,15 @@
+-- | A reference vault's first price, for test setups.
+module Canton.Vault.Test.Prices where
+
+import Canton.Api.Vault.V1
+import Canton.Vault.Reference.V1
+
+-- | The price a vault opens its first period at, signed by the registrar and the custodian.
+firstPrice : Text -> Party -> Party -> [Party] -> Decimal -> Decimal -> Optional Accrual -> Time -> Time -> ReferencePrice
+firstPrice vaultId vaultRegistrar custodian executors totalShares totalAssets accrual validFrom validUntil = ReferencePrice with
+  vaultId; vaultRegistrar; executors; totalShares; totalAssets; validFrom; validUntil
+  custodianOwners = [custodian]
+  epoch = 1
+  rate = Rate with asOf = validFrom; accrual; inputs = []
+  previousValidFrom = None
+  allotments = []

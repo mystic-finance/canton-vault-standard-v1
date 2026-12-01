@@ -6,7 +6,7 @@ import DA.Foldable (forA_)
 import DA.List (dedup)
 import DA.Optional (fromOptional, isSome)
 import DA.TextMap qualified as TextMap
-import DA.Time (RelTime, addRelTime, isLedgerTimeGE, isLedgerTimeLT)
+import DA.Time (RelTime, isLedgerTimeGE, isLedgerTimeLT)
 
 import Canton.Api.Vault.V1
 import Canton.Vault.Delegation.V1
@@ -33,19 +33,10 @@ template ReferenceQueuedDepositVault
     custodian : V2.Account
     underlyingInstrument : V2.InstrumentId
     shareInstrument : V2.InstrumentId
-    totalShares : Decimal
-      -- ^ The shares in issue as of `rateValidFrom`.
-    totalAssets : Decimal
-      -- ^ The vault's value as of `rateValidFrom`, before the virtual offset.
     pricing : Pricing
       -- ^ Where each roll takes the price from, fixed for the vault's life.
-    accrual : Optional Accrual
     depositFeeBps : Int
     redeemFeeBps : Int
-    rateValidFrom : Time
-    rateValidUntil : Time
-    epoch : Int
-      -- ^ The current period's number, counting rolls from 1; a request made in it carries it as its id.
     executors : [Party]
       -- ^ The parties who fulfil deposit requests together; any one of them may drop a request.
     settlementDeadlineWindow : RelTime
@@ -64,10 +55,7 @@ template ReferenceQueuedDepositVault
     signatory vaultRegistrar, custodianOwner custodian
     observer executors
 
-    ensure totalShares >= 0.0 && totalAssets >= 0.0
-        && epoch >= 1
-        && isSome custodian.owner
-        && rateValidUntil > rateValidFrom
+    ensure isSome custodian.owner
         && shareInstrument == V2.InstrumentId with admin = vaultRegistrar; id = vaultId
         && depositFeeBps >= 0 && depositFeeBps <= 10000
         && redeemFeeBps >= 0 && redeemFeeBps <= 10000
@@ -80,12 +68,12 @@ template ReferenceQueuedDepositVault
       view = view (instantOf this)
       convertToShares = convertToShares (instantOf this)
       convertToAssets = convertToAssets (instantOf this)
-      maxDeposit _account _extraArgs = pure 0.0
-      maxMint _account _extraArgs = pure 0.0
+      maxDeposit _priceCid _account _extraArgs = pure 0.0
+      maxMint _priceCid _account _extraArgs = pure 0.0
       maxWithdraw = maxWithdraw (instantOf this)
       maxRedeem = maxRedeem (instantOf this)
-      previewDeposit _assets = fail "deposits are queued: use Vault_RequestDeposit"
-      previewMint _shares = fail "deposits are queued: use Vault_RequestDeposit"
+      previewDeposit _priceCid _assets = fail "deposits are queued: use Vault_RequestDeposit"
+      previewMint _priceCid _shares = fail "deposits are queued: use Vault_RequestDeposit"
       previewWithdraw = previewWithdraw (instantOf this)
       previewRedeem = previewRedeem (instantOf this)
 
@@ -99,7 +87,7 @@ template ReferenceQueuedDepositVault
       vault_withdrawImpl = vault_withdrawImpl (instantOf this)
       vault_redeemImpl = vault_redeemImpl (instantOf this)
       vault_publicFetchImpl _self _arg = pure (view (toInterface @Vault this))
-      vault_publicConvertToAssetsImpl _self arg = convertToAssets (toInterface @Vault this) arg.shares
+      vault_publicConvertToAssetsImpl _self arg = convertToAssets (toInterface @Vault this) arg.priceCid arg.shares
 
     interface instance VaultAsyncDeposit for ReferenceQueuedDepositVault where
       view = AsyncView with
@@ -113,7 +101,7 @@ template ReferenceQueuedDepositVault
           r <- fetch cid
           live <- isLedgerTimeLT r.expiresAt
           pure $ if r.vaultRegistrar == vaultRegistrar && r.vaultId == vaultId && r.sender == account
-                      && r.epoch == requestId && live
+                      && requestId == queuedRequestId && live
             then r.assets else 0.0
         pure (sum amounts)
 
@@ -124,18 +112,16 @@ template ReferenceQueuedDepositVault
 
       vault_requestDepositImpl self arg = orDelegated (delegation arg.actors arg.sender arg.extraArgs)
         (\auth -> snd <$> exercise auth VaultDelegateAuth_RequestDeposit with
-          vaultCid = self; label = arg.label; assets = arg.assets; sender = arg.sender; receiver = arg.receiver; minSharesOut = arg.minSharesOut; actors = arg.actors; extraArgs = arg.extraArgs) do
-        requirePeriodOpen (instantOf' this)
+          vaultCid = self; label = arg.label; assets = arg.assets; sender = arg.sender; receiver = arg.receiver; minSharesOut = arg.minSharesOut
+          requestedAt = arg.requestedAt; requestedBefore = arg.requestedBefore; deadline = arg.deadline; actors = arg.actors; extraArgs = arg.extraArgs) do
+        deadline <- requestDeadline settlementDeadlineWindow arg.requestedAt arg.requestedBefore arg.deadline
         require "vault is not paused" (not paused)
-        assets' <- currentAssets (instantOf' this)
-        require "the deposit is worth shares at the current rate"
-          (assetsToShares totalShares assets' (deductFeeBps depositFeeBps arg.assets) > 0.0)
+        require "the deposit is positive" (arg.assets > 0.0)
         requireRegular "sender" arg.sender
         requireRegular "receiver" arg.receiver
         requireActing "sender" arg.sender arg.actors
         let from = arg.sender
             requester = regularAccountOwner from
-            deadline = addRelTime rateValidUntil settlementDeadlineWindow
         -- Each request is its own settlement, so an allocation made for it can settle nothing else.
         anchor <- create RequestAnchor with vaultId; vaultRegistrar; executors; requester; receiver = regularAccountOwner arg.receiver
         let settlement = settlementOf this anchor
@@ -145,7 +131,7 @@ template ReferenceQueuedDepositVault
           label = arg.label
           amount = arg.assets
           minOut = arg.minSharesOut
-          epoch; anchor; settlement
+          anchor; settlement
           escrow = V2.AllocationSpecification with
             admin = underlyingInstrument.admin
             authorizer = from
@@ -169,12 +155,12 @@ template ReferenceQueuedDepositVault
             nextIterationFunding = Some TextMap.empty
             committed = True
             meta = emptyMetadata
-          requestedAt = rateValidFrom
-          fundBy = rateValidUntil
-        pure Vault_RequestDepositResult with requestId = epoch; meta = emptyMetadata
+          requestedAt = arg.requestedAt
+          fundBy = arg.requestedBefore
+        pure Vault_RequestDepositResult with requestId = queuedRequestId; meta = emptyMetadata
 
     nonconsuming choice ReferenceQueuedDepositVault_Bind : ContractId QueuedDepositRequest
-      -- ^ Bind a request's allocations, once made exactly as requested, before the request's period ends.
+      -- ^ Bind a request's allocations, once made exactly as requested, before the request's `requestedBefore`.
       with
         requestCid : ContractId RequestAllocations
         underlyingAllocation : ContractId V2.Allocation
@@ -186,16 +172,16 @@ template ReferenceQueuedDepositVault
         r <- fetch requestCid
         require' ("request.vaultRegistrar", r.vaultRegistrar) isEqualR ("vaultRegistrar", vaultRegistrar)
         require' ("request.vaultId", r.vaultId) isEqualR ("vaultId", vaultId)
-        -- Bound only in the request's own period, before any later price is struck.
-        requirePeriodOpen (instantOf' this)
-        require "allocations are bound in the request's own period" (r.epoch == epoch)
+        -- Bound before any price the request is filled at is struck.
+        open <- isLedgerTimeLT r.fundBy
+        require "allocations are bound before the request's requestedBefore" open
         requireRequested "escrow" underlyingInstrument.admin r.settlement r.escrow underlyingAllocation
         requireRequested "share authorization" vaultRegistrar r.settlement r.authorization shareAllocation
         archive requestCid
         let expiresAt = fromOptional r.fundBy r.escrow.settlementDeadline
         report vaultRegistrar vaultId [Report with
           owner = r.escrow.authorizer; receiver = r.authorization.authorizer; actors = executors; meta = emptyMetadata
-          event = DepositRequested with request = RequestRef r.epoch r.label; assets = r.amount; deadline = expiresAt]
+          event = DepositRequested with request = RequestRef queuedRequestId r.label; assets = r.amount; deadline = expiresAt]
         create QueuedDepositRequest with
           vaultId; vaultRegistrar; executors
           requester = r.requester
@@ -207,13 +193,15 @@ template ReferenceQueuedDepositVault
           anchor = r.anchor
           underlyingAllocation; shareAllocation
           expiresAt
-          epoch = r.epoch
+          requestedBefore = r.fundBy
           minSharesOut = r.minOut
 
     nonconsuming choice ReferenceQueuedDepositVault_Fulfil : ()
-      -- ^ Fulfil requests made in earlier periods, in one transaction; one that fails fails them all. Each
-      -- fills at the price struck when the period after its own opened, or the current one if fewer shares.
+      -- ^ Fulfil requests in one transaction; one that fails fails them all. Each fills at the first price struck at
+      -- or after its `requestedBefore`, or the current one if fewer shares.
       with
+        priceCid : ContractId VaultPrice
+          -- ^ The current price.
         requestCids : [ContractId QueuedDepositRequest]
           -- ^ The requests to fulfil, each binding its escrow to its receiver's authorization. Each
           -- settles as its own batch on each registry.
@@ -225,7 +213,8 @@ template ReferenceQueuedDepositVault
           -- ^ The share registry's context for allocating and settling.
       controller executors
       do
-        requirePeriodOpen (instantOf' this)
+        current <- priceOf (instantOf' this) priceCid
+        requirePeriodOpen current
         require "vault is not paused" (not paused)
         require "fulfils at least one request" (requestCids /= [])
         requests <- forA requestCids $ \cid -> do
@@ -236,7 +225,6 @@ template ReferenceQueuedDepositVault
           pure request
         requireDistinct [(r.requester, r.label) | r <- requests]
           (concat [[r.underlyingAllocation, r.shareAllocation] | r <- requests])
-        forA_ requests $ \r -> require "a request is filled after the period it was made in" (r.epoch < epoch)
         prices <- forA priceCids $ \cid -> do
           price <- fetch cid
           require' ("price.vaultRegistrar", price.vaultRegistrar) isEqualR ("vaultRegistrar", vaultRegistrar)
@@ -246,9 +234,10 @@ template ReferenceQueuedDepositVault
         priced <- forA requests $ \r -> do
           funded <- view <$> fetch r.underlyingAllocation
           receiving <- view <$> fetch r.shareAllocation
-          (struckShares, struckAssets) <- struckFor r.epoch epoch (totalShares, totalAssets) prices
+          priced <- pricedEpoch r.requestedBefore (priceOpening current :: map openingOf prices)
+          (struckShares, struckAssets) <- struckFor (priced - 1) current.epoch (current.totalShares, current.totalAssets) prices
           let net = deductFeeBps depositFeeBps r.assets
-              shares = min (assetsToShares struckShares struckAssets net) (assetsToShares totalShares totalAssets net)
+              shares = min (assetsToShares struckShares struckAssets net) (assetsToShares current.totalShares current.totalAssets net)
           case r.minSharesOut of
             Some limit | shares < limit -> fail (vaultSlippageExceeded <> ": request " <> r.label)
             _ -> pure ()
@@ -272,9 +261,9 @@ template ReferenceQueuedDepositVault
         -- Each request settles under its own settlement: the custodian receives, the mint account sends.
         forA_ priced $ \p@(r, _, _, _) -> do
           let settlement = settlementOf this r.anchor
-          custodianSide <- allocateSides underlyingFactories underlyingExtraArgs settlement rateValidFrom underlyingInstrument.admin
+          custodianSide <- allocateSides underlyingFactories underlyingExtraArgs settlement current.validFrom underlyingInstrument.admin
             custodian (custodianOwner custodian) [] [receiverSide (underlyingLeg p)]
-          mintSide <- allocateSides shareFactories shareExtraArgs settlement rateValidFrom vaultRegistrar
+          mintSide <- allocateSides shareFactories shareExtraArgs settlement current.validFrom vaultRegistrar
             mintAccount [vaultRegistrar] [] [senderSide (shareLeg p)]
           _ <- exercise underlyingFactories.settlementFactory V2.SettlementFactory_SettleBatch with
             settlement
@@ -290,23 +279,23 @@ template ReferenceQueuedDepositVault
             extraArgs = shareExtraArgs
           archive r.anchor
 
-        recordFlow (instantOf' this) (sum (map (.assets) requests)) (sum [s | (_, _, _, s) <- priced])
+        recordFlow current (sum (map (.assets) requests)) (sum [s | (_, _, _, s) <- priced])
         report vaultRegistrar vaultId
           [ reportOf r executors (Deposited with assets = r.assets; shares = s; fromRequest = Some (requestRef r)) | (r, _, _, s) <- priced ]
 
     nonconsuming choice ReferenceQueuedDepositVault_Cancel : ()
-      -- ^ The requester cancels their request while its period is open, before its price can be struck.
+      -- ^ The requester cancels their request before its `requestedBefore`, before its price can be struck.
       with
         requestCid : ContractId QueuedDepositRequest
         actor : Party
       controller actor
       do
-        requirePeriodOpen (instantOf' this)
         request <- fetch requestCid
         require' ("request.vaultRegistrar", request.vaultRegistrar) isEqualR ("vaultRegistrar", vaultRegistrar)
         require' ("request.vaultId", request.vaultId) isEqualR ("vaultId", vaultId)
         require' ("actor", actor) isEqualR ("requester", request.requester)
-        require "a request is cancelled only in the period it was made in" (request.epoch == epoch)
+        open <- isLedgerTimeLT request.requestedBefore
+        require "a request is cancelled only before its requestedBefore" open
         archive requestCid
         archive request.anchor
         report vaultRegistrar vaultId [reportOf request [actor] (closed request CR_Cancelled)]
@@ -363,45 +352,51 @@ template ReferenceQueuedDepositVault
           underlyingFactories = underlying
           shareFactories = shares
 
-    choice ReferenceQueuedDepositVault_ClosePeriod : ContractId ClosedQueuedPeriod
-      -- ^ End the period; redemptions, requests and fulfilments against this vault fail from here on.
+    nonconsuming choice ReferenceQueuedDepositVault_ClosePeriod : ContractId ClosedQueuedPeriod
+      -- ^ End the period by archiving its price; redemptions and fulfilments fail until the next is opened.
+      with
+        priceCid : ContractId ReferencePrice
       controller vaultRegistrar
-      do create ClosedQueuedPeriod with vault = this
+      do
+        price <- fetch priceCid
+        requireOwnPrice vaultRegistrar vaultId price
+        archive priceCid
+        create ClosedQueuedPeriod with vault = this; price
 
 -- | A queued vault's period that takes no more actions, so its flows are final when it is opened again.
 template ClosedQueuedPeriod
   with
     vault : ReferenceQueuedDepositVault
+      -- ^ The vault's settings when the period closed.
+    price : ReferencePrice
   where
-    signatory vault.vaultRegistrar, custodianOwner vault.custodian
+    signatory price.vaultRegistrar, price.custodianOwners
 
-    choice ClosedQueuedPeriod_Open : ContractId ReferenceQueuedDepositVault
+    choice ClosedQueuedPeriod_Open : ContractId ReferencePrice
       -- ^ Open the next period, folding in the flows not yet counted and pricing it from the evidence.
       with
         flowCids : [ContractId PeriodFlow]
         evidence : PriceEvidence
         validUntil : Time
-      controller vault.vaultRegistrar
+      controller price.vaultRegistrar
       do
-        (shares, assets, pricing, now) <- rollTotals (instantOf' vault) flowCids evidence validUntil
-        requirePriceWithinLimits vault.priceLimits (instantOf' vault) shares assets
-        openNext vault shares assets pricing now validUntil
+        next <- rollTotals (instantOf' vault) price flowCids evidence validUntil
+        requirePriceWithinLimits vault.priceLimits price next
+        openQueued next
 
-    choice ClosedQueuedPeriod_OpenBeyondLimits : ContractId ReferenceQueuedDepositVault
+    choice ClosedQueuedPeriod_OpenBeyondLimits : ContractId ReferencePrice
       -- ^ Open the next period at a price outside the vault's limits, on the custodian's word as well.
       with
         flowCids : [ContractId PeriodFlow]
         evidence : PriceEvidence
         validUntil : Time
-      controller vault.vaultRegistrar, custodianOwner vault.custodian
-      do
-        (shares, assets, pricing, now) <- rollTotals (instantOf' vault) flowCids evidence validUntil
-        openNext vault shares assets pricing now validUntil
+      controller price.vaultRegistrar, price.custodianOwners
+      do openQueued =<< rollTotals (instantOf' vault) price flowCids evidence validUntil
 
-    choice ClosedQueuedPeriod_Reopen : ContractId ReferenceQueuedDepositVault
-      -- ^ Undo the close when the next period cannot be opened, restoring the vault as it was.
-      controller vault.vaultRegistrar
-      do create vault
+    choice ClosedQueuedPeriod_Reopen : ContractId ReferencePrice
+      -- ^ Undo the close when the next period cannot be opened, restoring the price as it was.
+      controller price.vaultRegistrar
+      do create price
 
 -- | A queued deposit, binding its escrow to its receiver's authorization until it is fulfilled.
 template QueuedDepositRequest
@@ -423,8 +418,8 @@ template QueuedDepositRequest
       -- ^ The receiver's authorization to be issued shares.
     expiresAt : Time
       -- ^ The escrow's deadline, after which it cannot be fulfilled.
-    epoch : Int
-      -- ^ The period the request was made in, which is its id.
+    requestedBefore : Time
+      -- ^ The time the request was made and funded by, which its price is struck after.
     minSharesOut : Optional Decimal
       -- ^ The fewest shares the requester accepts; fulfilment below it fails.
   where
@@ -433,7 +428,7 @@ template QueuedDepositRequest
 
     choice QueuedDepositRequest_Archive : ()
       -- ^ Drop a request: an executor at any time, the registrar once it has expired. The requester cancels through
-      -- the vault, while the request's period is open.
+      -- the vault, before the request's `requestedBefore`.
       with
         actor : Party
       controller actor
@@ -453,14 +448,9 @@ instantOf' v = ReferenceVault with
   custodian = v.custodian
   underlyingInstrument = v.underlyingInstrument
   shareInstrument = v.shareInstrument
-  totalShares = v.totalShares
-  totalAssets = v.totalAssets
   pricing = v.pricing
-  accrual = v.accrual
   depositFeeBps = v.depositFeeBps
   redeemFeeBps = v.redeemFeeBps
-  rateValidFrom = v.rateValidFrom
-  rateValidUntil = v.rateValidUntil
   depositCap = None
   paused = v.paused
   underlyingTransferFactory = v.underlyingTransferFactory
@@ -480,26 +470,6 @@ settlementFor v = V2.SettlementInfo with
   cid = None
   meta = emptyMetadata
 
--- | Opens the next period at the totals measured, keeping the price it strikes.
-openNext : ReferenceQueuedDepositVault -> Decimal -> Decimal -> Pricing -> Time -> Time -> Update (ContractId ReferenceQueuedDepositVault)
-openNext v shares assets pricing now validUntil = do
-  let next = v.epoch + 1
-  _ <- create PeriodPrice with
-    vaultId = v.vaultId
-    vaultRegistrar = v.vaultRegistrar
-    executors = v.executors
-    epoch = next
-    totalShares = shares
-    totalAssets = assets
-    allotments = []
-  create v with
-    totalShares = shares
-    totalAssets = assets
-    pricing
-    rateValidFrom = now
-    rateValidUntil = validUntil
-    epoch = next
-
 reportOf : QueuedDepositRequest -> [Party] -> VaultEvent -> Report
 reportOf r actors event = Report with owner = r.sender; receiver = r.receiverAccount; actors; event; meta = emptyMetadata
 
@@ -509,7 +479,7 @@ rejected r actors reason = (reportOf r actors (closed r CR_Rejected)) with
   meta = Metadata with values = TextMap.fromList [(rejectionKey, reason)]
 
 requestRef : QueuedDepositRequest -> RequestRef
-requestRef r = RequestRef with requestId = r.epoch; label = r.label
+requestRef r = RequestRef with requestId = queuedRequestId; label = r.label
 
 closed : QueuedDepositRequest -> CloseReason -> VaultEvent
 closed r reason = RequestClosed with request = requestRef r; amount = r.assets; reason

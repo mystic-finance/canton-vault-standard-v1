@@ -5,7 +5,7 @@ import DA.Assert ((===))
 import DA.Foldable (forA_)
 import DA.Optional (fromSome)
 import DA.TextMap qualified as TextMap
-import DA.Time (RelTime, addRelTime, days, minutes)
+import DA.Time (RelTime, addRelTime, days, hours, minutes)
 import Daml.Script
 
 import Canton.Api.Vault.V1
@@ -51,6 +51,7 @@ depositAs f delegate auth amount = do
   ds <- vaultDisclosure f
   trySubmit (actAs delegate <> discloseMany (fundsD :: ds)) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice; assets = amount; receiver = basicAccount f.alice; minSharesOut = None
       actors = [delegate]; extraArgs = under auth (depositArgs f [funds])
 
@@ -63,6 +64,7 @@ redeemAs f delegate auth shares receiver = do
   ds <- vaultDisclosure f
   trySubmit (actAs delegate <> discloseMany (ds <> poolDs <> ownedDs)) do
     exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId f.priceCid
       owner = basicAccount f.alice; shares; receiver = basicAccount receiver; minAssetsOut = None
       actors = [delegate]; extraArgs = under auth (redeemArgs f (map (toInterfaceContractId . fst) pool) owned)
 
@@ -108,6 +110,7 @@ mintAndWithdrawSpendWhatTheyMove = script do
   ds <- vaultDisclosure f
   minted <- submit (actAs bob <> discloseMany (fundsD :: ds)) do
     exerciseCmd f.vaultCid Vault_Mint with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice; shares = 20.0; receiver = basicAccount f.alice; maxAssetsIn = None
       actors = [bob]; extraArgs = under auth (depositArgs f [funds])
   minted.assets === 20.0
@@ -118,6 +121,7 @@ mintAndWithdrawSpendWhatTheyMove = script do
   ownedDs <- forA owned $ \cid -> fromSome <$> queryDisclosure f.alice cid
   withdrew <- submit (actAs bob <> discloseMany (ds <> poolDs <> ownedDs)) do
     exerciseCmd f.vaultCid Vault_Withdraw with
+      priceCid = toInterfaceContractId f.priceCid
       owner = basicAccount f.alice; assets = 5.0; receiver = basicAccount bob; maxSharesIn = None
       actors = [bob]; extraArgs = under auth (redeemArgs f (map (toInterfaceContractId . fst) pool) owned)
   withdrew.shares === 5.0
@@ -173,6 +177,7 @@ onlyTheDelegateActs = script do
   ds <- vaultDisclosure f
   failsWith "requires authorizers" =<< trySubmit (actAs carol <> discloseMany (authD :: fundsD :: ds)) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice; assets = 10.0; receiver = basicAccount f.alice; minSharesOut = None
       actors = [carol]; extraArgs = under auth (depositArgs f [funds])
 
@@ -180,25 +185,28 @@ onlyTheDelegateActs = script do
 tryAlone : Fixture -> Party -> ContractId VaultDelegateAuth -> Script [Either SubmitError ()]
 tryAlone f party auth = do
   ds <- vaultDisclosure f
+  now <- getTime
   let me = basicAccount f.alice
       args = ExtraArgs emptyChoiceContext emptyMetadata
       attempt : Commands a -> Script (Either SubmitError ())
       attempt cmd = trySubmit (actAs party <> discloseMany ds) (() <$ cmd)
   sequence
     [ attempt $ exerciseCmd auth VaultDelegateAuth_Deposit with
-        vaultCid = f.vaultCid; assets = 1.0; sender = me; receiver = me; minSharesOut = None; actors = [party]; extraArgs = args
+        vaultCid = f.vaultCid; priceCid = toInterfaceContractId f.priceCid; assets = 1.0; sender = me; receiver = me; minSharesOut = None; actors = [party]; extraArgs = args
     , attempt $ exerciseCmd auth VaultDelegateAuth_Mint with
-        vaultCid = f.vaultCid; shares = 1.0; sender = me; receiver = me; maxAssetsIn = None; actors = [party]; extraArgs = args
+        vaultCid = f.vaultCid; priceCid = toInterfaceContractId f.priceCid; shares = 1.0; sender = me; receiver = me; maxAssetsIn = None; actors = [party]; extraArgs = args
     , attempt $ exerciseCmd auth VaultDelegateAuth_Withdraw with
-        vaultCid = f.vaultCid; assets = 1.0; from = me; receiver = me; maxSharesIn = None; actors = [party]; extraArgs = args
+        vaultCid = f.vaultCid; priceCid = toInterfaceContractId f.priceCid; assets = 1.0; from = me; receiver = me; maxSharesIn = None; actors = [party]; extraArgs = args
     , attempt $ exerciseCmd auth VaultDelegateAuth_Redeem with
-        vaultCid = f.vaultCid; shares = 1.0; from = me; receiver = me; minAssetsOut = None; actors = [party]; extraArgs = args
+        vaultCid = f.vaultCid; priceCid = toInterfaceContractId f.priceCid; shares = 1.0; from = me; receiver = me; minAssetsOut = None; actors = [party]; extraArgs = args
     , attempt $ exerciseCmd auth VaultDelegateAuth_RequestDeposit with
         vaultCid = coerceContractId f.vaultCid; label = "x"; assets = 1.0; sender = me; receiver = me
         minSharesOut = None; actors = [party]; extraArgs = args
+        requestedAt = now; requestedBefore = addRelTime now (hours 1); deadline = None
     , attempt $ exerciseCmd auth VaultDelegateAuth_RequestRedeem with
         vaultCid = coerceContractId f.vaultCid; label = "x"; shares = 1.0; from = me; receiver = me
-        minAssetsOut = None; actors = [party]; extraArgs = args ]
+        minAssetsOut = None; actors = [party]; extraArgs = args
+        requestedAt = now; requestedBefore = addRelTime now (hours 1); deadline = None ]
 
 -- | Without the registrar, the delegate cannot use the authorization: a vault of its own, which the registrar did not
 -- sign, has only the delegate's authority.
@@ -232,6 +240,7 @@ onlyTheDelegateCallingUsesTheAuthorization = script do
   ds <- vaultDisclosure f
   failsWith "the delegate is not among the actors" =<< trySubmit (actAs mallory <> discloseMany (authD :: fundsD :: ds)) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice; assets = 10.0; receiver = basicAccount f.alice; minSharesOut = None
       actors = [mallory]; extraArgs = under auth (depositArgs f [funds])
 
@@ -246,6 +255,7 @@ aDelegatedEventNamesTheDelegate = script do
   ds <- vaultDisclosure f
   tree <- submitTree (actAs bob <> discloseMany (fundsD :: ds)) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice; assets = 10.0; receiver = basicAccount f.alice; minSharesOut = None
       actors = [bob]; extraArgs = under auth (depositArgs f [funds])
   [r] <- pure (vaultReports tree)
@@ -258,13 +268,15 @@ aDelegateQueuesADepositForTheOwner = script do
   bob <- allocateParty "bob"
   auth <- authorize env.alice bob env.registrar env.vaultId (Some 100.0) None (days 1)
   vd <- Q.vaultDisclosure env
+  (requestedAt, requestedBefore) <- Q.walletTimes env
   let requestAs auth label assets = trySubmit (actAs bob <> discloseMany [vd]) do
         exerciseCmd (toInterfaceContractId @VaultAsyncDeposit env.vaultCid) Vault_RequestDeposit with
           label; assets; sender = basicAccount env.alice; receiver = basicAccount env.alice; minSharesOut = None
+          requestedAt; requestedBefore; deadline = None
           actors = [bob]; extraArgs = under auth (ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata)
   Right rid <- requestAs auth "r1" 60.0
   (_, r) <- Q.published env env.alice "r1"
-  (r.requester, r.amount, rid.requestId) === (env.alice, 60.0, 1)
+  (r.requester, r.amount, rid.requestId) === (env.alice, 60.0, 0)
   auth <- authOf env.alice
   failsWith "the deposit allowance is exceeded" =<< requestAs auth "r2" 50.0
   allowances env.alice auth >>= (=== (Some 40.0, None))
@@ -276,9 +288,11 @@ aDelegateQueuesARedemptionForTheOwner = script do
   bob <- allocateParty "bob"
   auth <- authorize env.alice bob env.registrar env.vaultId None (Some 50.0) (days 1)
   vd <- R.vaultDisclosure env
+  (requestedAt, requestedBefore) <- R.walletTimes env
   let requestAs auth label shares = trySubmit (actAs bob <> discloseMany [vd]) do
         exerciseCmd (toInterfaceContractId @VaultAsyncRedeem env.vaultCid) Vault_RequestRedeem with
           label; shares; owner = basicAccount env.alice; receiver = basicAccount bob; minAssetsOut = None
+          requestedAt; requestedBefore; deadline = None
           actors = [bob]; extraArgs = under auth (ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata)
   Right _ <- requestAs auth "r1" 30.0
   (_, r) <- R.published env env.alice "r1"
@@ -298,5 +312,6 @@ aDelegatePaysInOnlyFromTheOwnersAccounts = script do
   ds <- vaultDisclosure f
   failsWith "the account is not the owner's" =<< trySubmit (actAs bob <> discloseMany (fundsD :: ds)) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount carol; assets = 10.0; receiver = basicAccount carol; minSharesOut = None
       actors = [bob]; extraArgs = under auth (depositArgs f [funds])

@@ -28,7 +28,7 @@ failsWith reason result = case result of
 setupLimited : Script Fixture
 setupLimited = do
   f <- setupVaultLimited lidoLimits 0 0 None None
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
   pure f
 
 -- | A closed period with what its opening will take.
@@ -39,13 +39,13 @@ data Roll = Roll with
   validUntil : Time
   ds : [Disclosure]
 
-closeForRoll : Fixture -> ContractId ReferenceVault -> Script Roll
-closeForRoll f vaultCid = do
+closeForRoll : Fixture -> Script Roll
+closeForRoll f = do
   flows <- query @PeriodFlow f.registrar
   pool <- query @MockHolding f.custodian
   ds <- poolDisclosures f
   now <- getTime
-  closed <- closePeriod f vaultCid
+  closed <- closePeriod f f.priceCid
   pure Roll with
     closed
     flowCids = map fst flows
@@ -53,12 +53,12 @@ closeForRoll f vaultCid = do
     validUntil = addRelTime now (hours 1)
     ds
 
-openAs : [Party] -> Roll -> Script (Either SubmitError (ContractId ReferenceVault))
+openAs : [Party] -> Roll -> Script (Either SubmitError (ContractId ReferencePrice))
 openAs parties r = trySubmit (actAs parties <> discloseMany r.ds) do
   exerciseCmd r.closed ClosedPeriod_Open with
     flowCids = r.flowCids; evidence = PoolHoldings (r.poolHoldingCids); validUntil = r.validUntil
 
-openBeyondAs : [Party] -> Roll -> Script (Either SubmitError (ContractId ReferenceVault))
+openBeyondAs : [Party] -> Roll -> Script (Either SubmitError (ContractId ReferencePrice))
 openBeyondAs parties r = trySubmit (actAs parties <> discloseMany r.ds) do
   exerciseCmd r.closed ClosedPeriod_OpenBeyondLimits with
     flowCids = r.flowCids; evidence = PoolHoldings (r.poolHoldingCids); validUntil = r.validUntil
@@ -78,7 +78,7 @@ aRollWithinTheLimitsNeedsOnlyTheRegistrar = script do
   f <- setupLimited
   _ <- fund f f.custodian 0.00001
   passTime (hours 1)
-  Right rolled <- openAs [f.registrar] =<< closeForRoll f f.vaultTemplateCid
+  Right rolled <- openAs [f.registrar] =<< closeForRoll f
   Some vault <- queryContractId f.registrar rolled
   vault.totalAssets === 100.00001
 
@@ -88,27 +88,27 @@ aRiseIsMeasuredOverTheTimeThePeriodRan : Script ()
 aRiseIsMeasuredOverTheTimeThePeriodRan = script do
   f <- setupLimited
   _ <- fund f f.custodian 0.00001
-  failsWith "the price rises within the vault's limit" =<< openAs [f.registrar] =<< closeForRoll f f.vaultTemplateCid
+  failsWith "the price rises within the vault's limit" =<< openAs [f.registrar] =<< closeForRoll f
 
 -- | A 10% rise in an hour is far beyond 10% a year, so the registrar alone cannot roll it.
 aRiseBeyondTheLimitIsRefused : Script ()
 aRiseBeyondTheLimitIsRefused = script do
   f <- setupLimited
   _ <- fund f f.custodian 10.0
-  failsWith "the price rises within the vault's limit" =<< openAs [f.registrar] =<< closeForRoll f f.vaultTemplateCid
+  failsWith "the price rises within the vault's limit" =<< openAs [f.registrar] =<< closeForRoll f
 
 aFallBeyondTheLimitIsRefused : Script ()
 aFallBeyondTheLimitIsRefused = script do
   f <- setupLimited
   shrinkPoolTo f 0.9
-  failsWith "the price falls within the vault's limit" =<< openAs [f.registrar] =<< closeForRoll f f.vaultTemplateCid
+  failsWith "the price falls within the vault's limit" =<< openAs [f.registrar] =<< closeForRoll f
 
 -- | A real move beyond the limits rolls when the custodian agrees too, and not on the registrar's word.
 registrarAndCustodianRollBeyondTheLimits : Script ()
 registrarAndCustodianRollBeyondTheLimits = script do
   f <- setupLimited
   shrinkPoolTo f 0.9
-  r <- closeForRoll f f.vaultTemplateCid
+  r <- closeForRoll f
   failsWith "requires authorizers" =<< openBeyondAs [f.registrar] r
   Right rolled <- openBeyondAs [f.registrar, f.custodian] r
   Some vault <- queryContractId f.registrar rolled
@@ -124,7 +124,7 @@ limitsChangeOnlyWithTheCustodian = script do
   widened <- submit (actAs [f.registrar, f.custodian]) do
     exerciseCmd f.vaultTemplateCid ReferenceVault_SetPriceLimits with limits = wider
   shrinkPoolTo f 0.9
-  Right _ <- openAs [f.registrar] =<< closeForRoll f widened
+  Right _ <- openAs [f.registrar] =<< closeForRoll f with vaultTemplateCid = widened; vaultCid = toInterfaceContractId widened
   pure ()
 
 invalidLimitsAreRefused : Script ()

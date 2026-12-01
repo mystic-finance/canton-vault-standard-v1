@@ -18,10 +18,11 @@ import Canton.Api.Vault.V1
 -- MUST each be able to reject it, and the executors to withdraw it. The escrow
 -- MUST pay the vault's `custodian` account or an account of its
 -- `vaultRegistrar`, an allocation made for one request MUST settle no other,
--- and the escrow's settlement deadline MUST be the end of the request's
--- period plus the vault's `settlementDeadlineWindow`, after which the
--- requester can withdraw it. A vault SHOULD settle only allocations created by
--- the share registry.
+-- and the escrow's settlement deadline MUST be the request's deadline, after
+-- which the requester can withdraw it. A vault MUST NOT accept a request's
+-- funding at or after its `requestedBefore`, so no one funds a request knowing
+-- its price. A vault SHOULD settle only allocations created by the share
+-- registry.
 --
 -- A vault may fill a request in parts. It MUST NOT fill a part for less of the
 -- underlying than that part's share of the requester's minimum, and the
@@ -66,6 +67,17 @@ interface VaultAsyncRedeem requires Vault where
       minAssetsOut : Optional Decimal
         -- ^ The least of the underlying the requester accepts for the whole
         -- request, or `None` for any rate.
+      requestedAt : Time
+        -- ^ The time the requester made the request, as in the token
+        -- standard's `Transfer`. Implementations MUST fail if it is after the
+        -- ledger time.
+      requestedBefore : Time
+        -- ^ The time the request must be made and funded by, which its pricing
+        -- counts from. Implementations MUST fail at or after it.
+      deadline : Optional Time
+        -- ^ The requester's deadline, or `None` for `requestedBefore` plus the
+        -- vault's `settlementDeadlineWindow`. Implementations MUST fail one
+        -- later than that, or not after `requestedBefore`.
       actors : [Party]
         -- ^ The parties executing the request.
         --

@@ -29,16 +29,18 @@ sign f venue ttl = do
       action = DepositCommand with sender = basicAccount f.alice; assets = 100.0; receiver = basicAccount f.alice; minSharesOut = None
       expiresAt = addRelTime now ttl
 
-run : Fixture -> Party -> ContractId VaultCommand -> ContractId ReferenceVault -> Script (Either SubmitError VaultActionResult)
-run f venue commandCid vaultCid = do
+run : Fixture -> Party -> ContractId VaultCommand -> ContractId ReferenceVault -> ContractId ReferencePrice -> Script (Either SubmitError VaultActionResult)
+run f venue commandCid vaultCid priceCid = do
   funds <- fund f f.alice 100.0
   Some fundsD <- queryDisclosure f.underlyingAdmin (fromInterfaceContractId funds : ContractId MockHolding)
   vaultD <- queryDisclosure f.registrar vaultCid
+  priceD <- queryDisclosure f.registrar priceCid
   registryD <- queryDisclosure f.underlyingAdmin f.registryTemplateCid
-  let ds = [d | Some d <- [vaultD, registryD]] <> [fundsD]
+  let ds = [d | Some d <- [vaultD, priceD, registryD]] <> [fundsD]
   trySubmit (actAs venue <> discloseMany ds) do
     exerciseCmd commandCid VaultCommand_Execute with
       vaultCid
+      priceCid = toInterfaceContractId priceCid
       extraArgs = depositArgs f [funds]
 
 -- | A command signed in one period runs in a later one, priced when it runs.
@@ -48,19 +50,20 @@ commandRunsAtTheOpenPeriod = script do
   venue <- allocateParty "venue"
   bob <- allocateParty "bob"
   commandCid <- sign f venue (hours 24)
-  _ <- deposit f f.vaultTemplateCid bob 100.0
+  _ <- deposit f f.priceCid bob 100.0
   -- Yield lands, and the signer is slower than the period.
   _ <- fund f f.custodian 10.0
   passTime (hours 3)
-  rolled <- rollPeriod f f.vaultTemplateCid
+  rolled <- rollPeriod f f.priceCid
   quote <- submit f.registrar do
     createAndExerciseCmd (QuoteProbe with caller = f.registrar) Probe_Quote with
-      vaultCid = toInterfaceContractId rolled
+      vaultCid = f.vaultCid
+      priceCid = toInterfaceContractId rolled
       party = f.alice
       assets = 100.0
       shares = 1.0
       extraArgs = depositArgs f []
-  Right result <- run f venue commandCid rolled
+  Right result <- run f venue commandCid f.vaultTemplateCid rolled
   result.shares === quote.depositPreview
 
 -- | A command runs up to, not at, its expiry.
@@ -72,16 +75,15 @@ commandPastItsExpiryIsRefused = script do
   early <- sign f venue (minutes 30)
   late <- sign f venue (minutes 30)
   setTime (addRelTime now (minutes 30 + microseconds (-1)))
-  Right _ <- run f venue early f.vaultTemplateCid
+  Right _ <- run f venue early f.vaultTemplateCid f.priceCid
   setTime (addRelTime now (minutes 30))
-  failsWith "command has not expired" =<< run f venue late f.vaultTemplateCid
+  failsWith "command has not expired" =<< run f venue late f.vaultTemplateCid f.priceCid
 
 -- | A sibling vault under the same registrar is not the vault the command names.
 commandForAnotherVaultIsRefused : Script ()
 commandForAnotherVaultIsRefused = script do
   f <- setupVault
   venue <- allocateParty "venue"
-  now <- getTime
   sibling <- submit (actAs [f.registrar, f.custodian]) do
     createCmd ReferenceVault with
       vaultId = "reference-2"
@@ -89,20 +91,15 @@ commandForAnotherVaultIsRefused = script do
       custodian = basicAccount f.custodian
       underlyingInstrument = f.underlying
       shareInstrument = f.shares with id = "reference-2"
-      totalShares = 0.0
-      totalAssets = 0.0
-      accrual = None
       depositFeeBps = 0
       redeemFeeBps = 0
-      rateValidFrom = now
-      rateValidUntil = addRelTime now (hours 1)
       depositCap = None
       paused = False
       underlyingTransferFactory = f.registryCid
       pricing = PoolPricing
       priceLimits = wideLimits
   commandCid <- sign f venue (hours 24)
-  Left _ <- run f venue commandCid sibling
+  Left _ <- run f venue commandCid sibling f.priceCid
   pure ()
 
 -- | A vault reusing the id under another registrar is not the vault the command names.
@@ -111,7 +108,6 @@ commandForAnotherRegistrarIsRefused = script do
   f <- setupVault
   venue <- allocateParty "venue"
   rogue <- allocateParty "rogue"
-  now <- getTime
   impostor <- submit rogue do
     createCmd ReferenceVault with
       vaultId = "reference-1"
@@ -119,13 +115,8 @@ commandForAnotherRegistrarIsRefused = script do
       custodian = basicAccount rogue
       underlyingInstrument = f.underlying
       shareInstrument = V2.InstrumentId with admin = rogue; id = "reference-1"
-      totalShares = 0.0
-      totalAssets = 0.0
-      accrual = None
       depositFeeBps = 0
       redeemFeeBps = 0
-      rateValidFrom = now
-      rateValidUntil = addRelTime now (hours 1)
       depositCap = None
       paused = False
       underlyingTransferFactory = f.registryCid
@@ -139,6 +130,7 @@ commandForAnotherRegistrarIsRefused = script do
   submitMustFail (actAs venue <> discloseMany ([d | Some d <- [impostorD, registryD]] <> [fundsD])) do
     exerciseCmd commandCid VaultCommand_Execute with
       vaultCid = impostor
+      priceCid = toInterfaceContractId f.priceCid
       extraArgs = depositArgs f [funds]
 
 commandIsCancelledOnlyByItsActors : Script ()

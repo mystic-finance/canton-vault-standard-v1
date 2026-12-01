@@ -24,13 +24,15 @@ setPaused f vaultCid paused = submit f.registrar do
 pauseStopsEntriesNotExits : Script ()
 pauseStopsEntriesNotExits = script do
   f <- setupVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
   paused <- setPaused f f.vaultTemplateCid True
-  ds <- disclosuresFor f paused
+  ds <- disclosuresFor (withVault f paused) f.priceCid
   funds <- fund f f.alice 100.0
   let vaultCid : ContractId Vault = toInterfaceContractId paused
+      priceCid = toInterfaceContractId f.priceCid
   submitMustFail (actAs f.alice <> discloseMany ds) do
     exerciseCmd vaultCid Vault_Deposit with
+      priceCid
       sender = basicAccount f.alice
       assets = 100.0
       receiver = basicAccount f.alice
@@ -39,6 +41,7 @@ pauseStopsEntriesNotExits = script do
       extraArgs = depositArgs f [funds]
   submitMustFail (actAs f.alice <> discloseMany ds) do
     exerciseCmd vaultCid Vault_Mint with
+      priceCid
       sender = basicAccount f.alice
       shares = 10.0
       receiver = basicAccount f.alice
@@ -51,6 +54,7 @@ pauseStopsEntriesNotExits = script do
   aliceShares <- map fst <$> query @ShareHolding f.alice
   _ <- submit (actAs f.alice <> discloseMany (ds <> poolDs)) do
     exerciseCmd vaultCid Vault_Redeem with
+      priceCid
       shares = 100.0
       owner = basicAccount f.alice
       receiver = basicAccount f.alice
@@ -59,7 +63,7 @@ pauseStopsEntriesNotExits = script do
       extraArgs = redeemArgs f (map (toInterfaceContractId . fst) pool) aliceShares
 
   resumed <- setPaused f paused False
-  _ <- deposit f resumed f.alice 100.0
+  _ <- deposit (withVault f resumed) f.priceCid f.alice 100.0
   pure ()
 
 -- | While paused the vault quotes no room to deposit or mint.
@@ -70,6 +74,7 @@ pausedVaultQuotesNoRoom = script do
   quote <- submit f.registrar do
     createAndExerciseCmd (QuoteProbe with caller = f.registrar) Probe_Quote with
       vaultCid = toInterfaceContractId paused
+      priceCid = toInterfaceContractId f.priceCid
       party = f.alice
       assets = 1.0
       shares = 1.0
@@ -81,11 +86,12 @@ pausedVaultQuotesNoRoom = script do
 actionsAfterTheCloseAreRefused : Script ()
 actionsAfterTheCloseAreRefused = script do
   f <- setupVault
-  ds <- disclosuresFor f f.vaultTemplateCid
+  ds <- disclosuresFor f f.priceCid
   funds <- fund f f.alice 100.0
-  _ <- closePeriod f f.vaultTemplateCid
+  _ <- closePeriod f f.priceCid
   submitMustFail (actAs f.alice <> discloseMany ds) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice
       assets = 100.0
       receiver = basicAccount f.alice
@@ -98,9 +104,9 @@ theNextPeriodCountsEveryAction : Script ()
 theNextPeriodCountsEveryAction = script do
   f <- setupVault
   bob <- allocateParty "bob"
-  first <- deposit f f.vaultTemplateCid f.alice 100.0
-  second <- deposit f f.vaultTemplateCid bob 100.0
-  closed <- closePeriod f f.vaultTemplateCid
+  first <- deposit f f.priceCid f.alice 100.0
+  second <- deposit f f.priceCid bob 100.0
+  closed <- closePeriod f f.priceCid
   flows <- query @PeriodFlow f.registrar
   pool <- query @MockHolding f.custodian
   poolDs <- poolDisclosures f
@@ -117,10 +123,10 @@ theNextPeriodCountsEveryAction = script do
 poolTotalIsTheCustodiansHoldings : Script ()
 poolTotalIsTheCustodiansHoldings = script do
   f <- setupVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
   _ <- fund f f.custodian 5.0
   pool <- query @MockHolding f.custodian
-  ds <- disclosuresFor f f.vaultTemplateCid
+  ds <- disclosuresFor f f.priceCid
   poolDs <- poolDisclosures f
   total <- submit (actAs f.alice <> discloseMany (ds <> poolDs)) do
     exerciseCmd f.vaultTemplateCid ReferenceVault_PoolTotal with
@@ -133,15 +139,17 @@ actionsReportEventsToTheirParties : Script ()
 actionsReportEventsToTheirParties = script do
   f <- setupVault
   bob <- allocateParty "bob"
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
-  rolled <- rollPeriod f f.vaultTemplateCid
+  _ <- deposit f f.priceCid f.alice 100.0
+  rolled <- rollPeriod f f.priceCid
   ds <- disclosuresFor f rolled
-  let vaultCid : ContractId Vault = toInterfaceContractId rolled
+  let vaultCid = f.vaultCid
+      priceCid = toInterfaceContractId rolled
       reported tree = [(r.event, r.owner, r.receiver, r.observers) | r <- vaultReports tree]
 
   funds <- fund f f.alice 100.0
   minted <- submitTree (actAs f.alice <> discloseMany ds) do
     exerciseCmd vaultCid Vault_Mint with
+      priceCid
       sender = basicAccount f.alice
       shares = 10.0
       receiver = basicAccount f.alice
@@ -155,6 +163,7 @@ actionsReportEventsToTheirParties = script do
   aliceShares <- map fst <$> query @ShareHolding f.alice
   withdrew <- submitTree (actAs f.alice <> discloseMany (ds <> poolDs)) do
     exerciseCmd vaultCid Vault_Withdraw with
+      priceCid
       assets = 5.0
       owner = basicAccount f.alice
       receiver = basicAccount f.alice
@@ -168,6 +177,7 @@ actionsReportEventsToTheirParties = script do
   aliceShares' <- map fst <$> query @ShareHolding f.alice
   redeemed <- submitTree (actAs f.alice <> discloseMany (ds <> poolDs')) do
     exerciseCmd vaultCid Vault_Redeem with
+      priceCid
       shares = 5.0
       owner = basicAccount f.alice
       receiver = basicAccount bob
@@ -188,9 +198,11 @@ repinnedFactoryCarriesTheTransfers = script do
   Some oldD <- queryDisclosure f.underlyingAdmin f.registryTemplateCid
   g <- repin f (toInterfaceContractId pendingCid) pendingD
   Some vaultD <- queryDisclosure g.registrar g.vaultTemplateCid
+  Some priceD <- queryDisclosure g.registrar g.priceCid
   funds <- fund g g.alice 100.0
-  submitMustFail (actAs g.alice <> discloseMany [vaultD, pendingD, oldD]) do
+  submitMustFail (actAs g.alice <> discloseMany [vaultD, priceD, pendingD, oldD]) do
     exerciseCmd g.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId g.priceCid
       sender = basicAccount g.alice
       assets = 100.0
       receiver = basicAccount g.alice
@@ -215,8 +227,8 @@ reopenRestoresTheVault : Script ()
 reopenRestoresTheVault = script do
   f <- setupVault
   bob <- allocateParty "bob"
-  first <- deposit f f.vaultTemplateCid f.alice 100.0
-  closed <- closePeriod f f.vaultTemplateCid
+  first <- deposit f f.priceCid f.alice 100.0
+  closed <- closePeriod f f.priceCid
   reopened <- submit f.registrar do
     exerciseCmd closed ClosedPeriod_Reopen
   second <- deposit f reopened bob 100.0

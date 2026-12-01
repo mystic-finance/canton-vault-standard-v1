@@ -22,7 +22,8 @@ data CloseReason
   | CR_Cancelled
     -- ^ The requester or the receiver ended it.
   | CR_Expired
-    -- ^ It was not funded in its period, or its deadline passed.
+    -- ^ It was not funded before its `requestedBefore`, or its deadline
+    -- passed.
   | -- | Used to represent vault-specific reasons.
     CR_Custom with
       id : Text

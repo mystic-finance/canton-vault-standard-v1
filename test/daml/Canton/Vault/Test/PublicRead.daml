@@ -20,16 +20,20 @@ template VaultReader
       with vaultCid : ContractId Vault
       controller reader
       do exercise vaultCid Vault_PublicFetch with actors = [reader]
-    choice VaultReader_Convert : Decimal
-      with vaultCid : ContractId Vault; shares : Decimal
+    choice VaultReader_Price : VaultPriceView
+      with priceCid : ContractId VaultPrice
       controller reader
-      do exercise vaultCid Vault_PublicConvertToAssets with shares; actors = [reader]
+      do exercise priceCid VaultPrice_PublicFetch with actors = [reader]
+    choice VaultReader_Convert : Decimal
+      with vaultCid : ContractId Vault; priceCid : ContractId VaultPrice; shares : Decimal
+      controller reader
+      do exercise vaultCid Vault_PublicConvertToAssets with priceCid; shares; actors = [reader]
     choice VaultReader_Fetch : Decimal
-      with vaultCid : ContractId Vault; shares : Decimal
+      with vaultCid : ContractId Vault; priceCid : ContractId VaultPrice; shares : Decimal
       controller reader
       do
         vault <- fetch vaultCid
-        convertToAssets vault shares
+        convertToAssets vault priceCid shares
 
 -- | A reference vault that serves its public reads to the readers it names alone.
 template SelectiveVault
@@ -66,7 +70,7 @@ template SelectiveVault
         pure (view (toInterface @Vault this))
       vault_publicConvertToAssetsImpl _self arg = do
         servesReader readers arg.actors
-        convertToAssets (toInterface @Vault this) arg.shares
+        convertToAssets (toInterface @Vault this) arg.priceCid arg.shares
 
 inner : SelectiveVault -> Vault
 inner = toInterface . (.vault)
@@ -75,41 +79,50 @@ servesReader : [Party] -> [Party] -> Update ()
 servesReader readers actors = assertMsg "the vault does not serve this reader" (any (`elem` readers) actors)
 
 -- | A vault of 100 that earned 10, so a share is worth more than one unit.
-setupEarned : Script (Fixture, ContractId ReferenceVault)
+setupEarned : Script (Fixture, ContractId ReferencePrice)
 setupEarned = do
   f <- setupVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
   _ <- fund f f.custodian 10.0
-  rolled <- rollPeriod f f.vaultTemplateCid
+  rolled <- rollPeriod f f.priceCid
   pure (f, rolled)
 
-viewVault : Party -> Disclosure -> ContractId Vault -> Script (Either SubmitError VaultView)
-viewVault reader d vaultCid = trySubmit (actAs reader <> discloseMany [d]) do
+viewVault : Party -> [Disclosure] -> ContractId Vault -> Script (Either SubmitError VaultView)
+viewVault reader ds vaultCid = trySubmit (actAs reader <> discloseMany ds) do
   createAndExerciseCmd (VaultReader with reader) VaultReader_View with vaultCid
 
-convertAt : Party -> Disclosure -> ContractId Vault -> Script (Either SubmitError Decimal)
-convertAt reader d vaultCid = trySubmit (actAs reader <> discloseMany [d]) do
-  createAndExerciseCmd (VaultReader with reader) VaultReader_Convert with vaultCid; shares = 40.0
+viewPrice : Party -> [Disclosure] -> ContractId VaultPrice -> Script (Either SubmitError VaultPriceView)
+viewPrice reader ds priceCid = trySubmit (actAs reader <> discloseMany ds) do
+  createAndExerciseCmd (VaultReader with reader) VaultReader_Price with priceCid
+
+convertAt : Party -> [Disclosure] -> ContractId Vault -> ContractId VaultPrice -> Script (Either SubmitError Decimal)
+convertAt reader ds vaultCid priceCid = trySubmit (actAs reader <> discloseMany ds) do
+  createAndExerciseCmd (VaultReader with reader) VaultReader_Convert with vaultCid; priceCid; shares = 40.0
 
 -- Tests
 ---------
 
--- | A party the reference vault is disclosed to reads its view and conversion, which a plain fetch cannot.
+-- | A party the reference vault and its price are disclosed to reads their views and a conversion, which a plain fetch
+-- cannot.
 anyDisclosedPartyReadsTheReferenceVault : Script ()
 anyDisclosedPartyReadsTheReferenceVault = script do
   (f, rolled) <- setupEarned
   reader <- allocateParty "reader"
-  Some d <- queryDisclosure f.registrar rolled
-  Some vault <- queryContractId f.registrar rolled
+  Some vd <- queryDisclosure f.registrar f.vaultTemplateCid
+  Some pd <- queryDisclosure f.registrar rolled
+  Some vault <- queryContractId f.registrar f.vaultTemplateCid
+  Some price <- queryContractId f.registrar rolled
   let v = view (toInterface @Vault vault)
-      vaultCid = toInterfaceContractId rolled
-  Right got <- viewVault reader d vaultCid
-  Right assets <- convertAt reader d vaultCid
-  got === v
-  assets === mulDivDown 40.0 (v.totalAssets + v.virtualAssets) (v.totalShares + v.virtualShares)
+      p = view (toInterface @VaultPrice price)
+      priceCid = toInterfaceContractId rolled
+  Right got <- viewVault reader [vd] f.vaultCid
+  Right gotPrice <- viewPrice reader [pd] priceCid
+  Right assets <- convertAt reader [vd, pd] f.vaultCid priceCid
+  (got, gotPrice) === (v, p)
+  assets === mulDivDown 40.0 (p.totalAssets + v.virtualAssets) (p.totalShares + v.virtualShares)
   assertMsg "a share is worth more than one unit" (assets > 40.0)
-  failsWith "requires one of the stakeholders" =<< trySubmit (actAs reader <> discloseMany [d]) do
-    createAndExerciseCmd (VaultReader with reader) VaultReader_Fetch with vaultCid; shares = 40.0
+  failsWith "requires one of the stakeholders" =<< trySubmit (actAs reader <> discloseMany [vd, pd]) do
+    createAndExerciseCmd (VaultReader with reader) VaultReader_Fetch with vaultCid = f.vaultCid; priceCid; shares = 40.0
 
 -- | A vault that names its readers serves them, and refuses a party it has not named though the vault is disclosed
 -- to it.
@@ -118,15 +131,19 @@ aVaultServesOnlyTheReadersItNames = script do
   (f, rolled) <- setupEarned
   allocator <- allocateParty "allocator"
   stranger <- allocateParty "stranger"
-  Some vault <- queryContractId f.registrar rolled
+  Some vault <- queryContractId f.registrar f.vaultTemplateCid
+  Some price <- queryContractId f.registrar rolled
   selective <- submit (actAs [f.registrar, f.custodian]) $
-    archiveCmd rolled *> createCmd SelectiveVault with vault; readers = [allocator]
+    archiveCmd f.vaultTemplateCid *> createCmd SelectiveVault with vault; readers = [allocator]
   Some d <- queryDisclosure f.registrar selective
+  Some pd <- queryDisclosure f.registrar rolled
   let v = view (toInterface @Vault vault)
+      p = view (toInterface @VaultPrice price)
       vaultCid = toInterfaceContractId selective
-  Right got <- viewVault allocator d vaultCid
-  Right assets <- convertAt allocator d vaultCid
+      priceCid = toInterfaceContractId rolled
+  Right got <- viewVault allocator [d] vaultCid
+  Right assets <- convertAt allocator [d, pd] vaultCid priceCid
   got === v
-  assets === mulDivDown 40.0 (v.totalAssets + v.virtualAssets) (v.totalShares + v.virtualShares)
-  failsWith "the vault does not serve this reader" =<< viewVault stranger d vaultCid
-  failsWith "the vault does not serve this reader" =<< convertAt stranger d vaultCid
+  assets === mulDivDown 40.0 (p.totalAssets + v.virtualAssets) (p.totalShares + v.virtualShares)
+  failsWith "the vault does not serve this reader" =<< viewVault stranger [d] vaultCid
+  failsWith "the vault does not serve this reader" =<< convertAt stranger [d, pd] vaultCid priceCid

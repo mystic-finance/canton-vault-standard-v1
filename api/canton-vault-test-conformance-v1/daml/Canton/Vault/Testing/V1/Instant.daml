@@ -217,12 +217,13 @@ viewQuotesEveryPath : Harness -> Script ()
 viewQuotesEveryPath h = forA_ [(s, c) | s <- seeds 2, c <- feeConfigs <> accrualConfigs] $ \(seed, config) ->
   withHistory h config seed $ \d -> do
     v <- viewOf d
-    v.rate.accrual === config.accrual
+    p <- priceViewOf d
+    p.rate.accrual === config.accrual
     start <- getTime
-    passTime (convertMicrosecondsToRelTime (convertRelTimeToMicroseconds (subTime v.rateValidUntil start) / 2))
+    passTime (convertMicrosecondsToRelTime (convertRelTimeToMicroseconds (subTime p.validUntil start) / 2))
     t <- getTime
     forA_ [1.0, 33.3333333333, 777.777, amountFrom (next seed)] $ \x -> do
-        let q = quote v t x x
+        let q = quote v p t x x
         readVault d (ConvertToShares x) noArgs >>= (=== q.toShares)
         readVault d (ConvertToAssets x) noArgs >>= (=== q.toAssets)
         unless (depositsQueued d) do
@@ -422,15 +423,15 @@ nothingIsIssuedForNothing h = do
           shares === 0.0
           refused "a deposit worth no shares" =<< perform d [alice] (Deposit ulp me me None)
 
--- | Actions fail once the rate period ends.
+-- | Actions fail once the price's period ends.
 actionsFailWhenThePeriodEnds : Harness -> Script ()
 actionsFailWhenThePeriodEnds h = withHistory h plainConfig 67 $ \d -> do
   alice <- allocateParty "alice"
   let me = basic alice
   enter d alice "alice" 100.0
   d.fund alice 100.0
-  v <- viewOf d
-  setTime v.rateValidUntil
+  p <- priceViewOf d
+  setTime p.validUntil
   unless (depositsQueued d) do
     refused "a deposit at the end of the period" =<< perform d [alice] (Deposit 10.0 me me None)
     refused "a mint at the end of the period" =<< perform d [alice] (Mint 1.0 me me None)
@@ -438,20 +439,40 @@ actionsFailWhenThePeriodEnds h = withHistory h plainConfig 67 $ \d -> do
     refused "a redemption at the end of the period" =<< perform d [alice] (Redeem 1.0 me me None)
     refused "a withdrawal at the end of the period" =<< perform d [alice] (Withdraw 1.0 me me None)
 
--- | A party the vault is disclosed to reads its view and conversions through the public choices.
+-- | A party the vault is disclosed to reads its view, its price and conversions through the public choices.
 publicReadsServeTheView : Harness -> Script ()
 publicReadsServeTheView h = withHistory h plainConfig 71 $ \d -> do
   dave <- allocateParty "dave"
   ctx <- d.entry (basic dave)
   vaultCid <- d.vault
+  priceCid <- d.price
   v <- viewOf d
-  fetched <- trySubmit (actAs dave <> discloseMany ctx.disclosures) do
+  p <- priceViewOf d
+  let disclosed = actAs dave <> discloseMany ctx.disclosures
+  fetched <- trySubmit disclosed do
     exerciseCmd vaultCid Vault_PublicFetch with actors = [dave]
   case fetched of
     Left _ -> skip "the vault does not serve this party"
     Right got -> do
       got === v
+      submit disclosed (exerciseCmd priceCid VaultPrice_PublicFetch with actors = [dave]) >>= (=== p)
       worth <- readVault d (ConvertToAssets 10.0) noArgs
-      public <- submit (actAs dave <> discloseMany ctx.disclosures) do
-        exerciseCmd vaultCid Vault_PublicConvertToAssets with shares = 10.0; actors = [dave]
+      public <- submit disclosed do
+        exerciseCmd vaultCid Vault_PublicConvertToAssets with priceCid; shares = 10.0; actors = [dave]
       public === worth
+
+-- | Opening the next period publishes a new price that does not start before it was published, and the last one is
+-- archived or ends before it starts.
+pricesDoNotOverlap : Harness -> Script ()
+pricesDoNotOverlap h = withHistory h plainConfig 73 $ \d -> do
+  oldCid <- d.price
+  old <- priceViewOf d
+  _ <- d.nextPeriod
+  published <- getTime
+  newCid <- d.price
+  new <- priceViewOf d
+  assertMsg "the next period has a price of its own" (newCid /= oldCid)
+  assertMsg ("a price starting at " <> show new.validFrom <> " was published by " <> show published) (new.validFrom <= published)
+  queryInterfaceContractId d.reader oldCid >>= \case
+    None -> pure ()
+    Some still -> assertMsg "the last price ends before the next starts" (still.validUntil <= new.validFrom)

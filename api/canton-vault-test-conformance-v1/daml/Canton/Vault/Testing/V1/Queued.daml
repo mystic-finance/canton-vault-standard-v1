@@ -6,7 +6,7 @@ import DA.Assert ((===))
 import DA.Foldable (forA_)
 import DA.List (dedup, head)
 import DA.TextMap qualified as TextMap
-import DA.Time (addRelTime, microseconds)
+import DA.Time (addRelTime, microseconds, seconds)
 import Daml.Script
 
 import Splice.Api.Token.AllocationRequestV2
@@ -32,12 +32,17 @@ eachQueuedDirection h body = do
           fresh <- h.deploy plainConfig
           forA_ fresh $ \d' -> forA_ d'.queue $ \q' -> body d' q' False
 
--- | A request in the direction, from Alice's basic account to the receiver's.
+-- | A request in the direction, from Alice's basic account to the receiver's, at a wallet's times.
 requestIn : Deployment -> Bool -> Party -> Party -> Text -> Decimal -> Optional Decimal -> Script (Either SubmitError Requested)
-requestIn d deposits requester receiver label amount minimum =
+requestIn d deposits requester receiver label amount minimum = do
+  times <- walletTimes d
+  requestInAt d deposits times requester receiver label amount minimum
+
+requestInAt : Deployment -> Bool -> Times -> Party -> Party -> Text -> Decimal -> Optional Decimal -> Script (Either SubmitError Requested)
+requestInAt d deposits times requester receiver label amount minimum =
   if deposits
-    then requestDeposit d requester (basic requester) (basic receiver) label amount minimum
-    else requestRedeem d requester (basic requester) (basic receiver) label amount minimum
+    then requestDepositAt d times requester (basic requester) (basic receiver) label amount minimum
+    else requestRedeemAt d times requester (basic requester) (basic receiver) label amount minimum
 
 -- | Gives the party what a request in the direction escrows: underlying for a deposit, shares for a redemption.
 provide : Deployment -> Bool -> Party -> Decimal -> Script ()
@@ -72,25 +77,61 @@ queuedDirectionsHaveNoInstantPath h = eachQueuedDirection h $ \d _ deposits -> d
     refused "an instant withdrawal" =<< perform d [alice] (Withdraw 1.0 me me None)
     refused "an instant redemption" =<< perform d [alice] (Redeem 1.0 me me None)
 
--- | A request publishes allocation requests under the vault's executors, committed until the end of its period
--- plus the window, and the vault says when requests are priced, when their fee is fixed and how they share a shortfall.
+-- | A request publishes allocation requests under the vault's executors, committed until its `requestedBefore` plus
+-- the window, and the vault says when requests are priced, when their fee is fixed and how they share a shortfall.
 requestsPublishTheirTerms : Harness -> Script ()
 requestsPublishTheirTerms h = eachQueuedDirection h $ \d _ deposits -> do
   alice <- allocateParty "alice"
   provide d deposits alice 50.0
-  v <- viewOf d
+  times <- walletTimes d
   async <- asyncViewOf d deposits
   assertMsg "the async view says when requests are priced" (TextMap.member requestPricingKey async.meta.values)
   assertMsg "the async view says when a request's fee is fixed" (TextMap.member requestFeeKey async.meta.values)
   assertMsg "the async view says how requests share a shortfall" (TextMap.member fillOrderKey async.meta.values)
-  r <- succeeded "a request" =<< requestIn d deposits alice alice "terms" 50.0 None
+  r <- succeeded "a request" =<< requestInAt d deposits times alice alice "terms" 50.0 None
   assertMsg "the request publishes an allocation request" (r.allocationRequests /= [])
-  let deadline = addRelTime v.rateValidUntil async.settlementDeadlineWindow
+  let deadline = addRelTime times.requestedBefore async.settlementDeadlineWindow
   forA_ r.allocationRequests $ \(_, ar) -> do
     assertMsg "the settlement's executors are the vault's" (sameParties ar.settlement.executors async.executors)
     forA_ ar.allocations $ \spec -> case spec.settlementDeadline of
       Some t -> assertMsg ("committed until " <> show deadline <> ", not " <> show t) (t == deadline)
       None -> abort "an allocation is requested with no deadline"
+
+-- | A request is refused if its `requestedAt` is after the ledger time, if it is made at or after its
+-- `requestedBefore`, or if its deadline is past the vault's window or not after its `requestedBefore`; an earlier
+-- deadline it chooses is the one its allocations are committed until.
+requestTimesAreChecked : Harness -> Script ()
+requestTimesAreChecked h = eachQueuedDirection h $ \d _ deposits -> do
+  alice <- allocateParty "alice"
+  provide d deposits alice 50.0
+  async <- asyncViewOf d deposits
+  base <- walletTimes d
+  now <- getTime
+  let latest = addRelTime base.requestedBefore async.settlementDeadlineWindow
+      attempt label times = requestInAt d deposits times alice alice label 10.0 None
+  refused "a request whose requestedAt is after the ledger time" =<< attempt "early" (base with requestedAt = addRelTime now (seconds 1))
+  refused "a request made at its requestedBefore" =<< attempt "late" (base with requestedBefore = now)
+  refused "a deadline past the vault's window" =<< attempt "long" (base with deadline = Some (addRelTime latest (microseconds 1)))
+  refused "a deadline not after the requestedBefore" =<< attempt "short" (base with deadline = Some base.requestedBefore)
+  let chosen = addRelTime base.requestedBefore (microseconds 1)
+  r <- succeeded "a request with an earlier deadline" =<< attempt "chosen" (base with deadline = Some chosen)
+  forA_ r.allocationRequests $ \(_, ar) -> forA_ ar.allocations $ \spec ->
+    assertMsg ("committed until " <> show chosen <> ", not " <> show spec.settlementDeadline) (spec.settlementDeadline == Some chosen)
+
+-- | A vault refuses a request's funding at or after its `requestedBefore`, so no one funds a request knowing its price.
+requestsAreFundedBeforeTheirRequestedBefore : Harness -> Script ()
+requestsAreFundedBeforeTheirRequestedBefore h = eachQueuedDirection h $ \d q deposits -> do
+  alice <- allocateParty "alice"
+  provide d deposits alice 20.0
+  base <- walletTimes d
+  now <- getTime
+  let soon = addRelTime now (seconds 1)
+  late <- succeeded "a request" =<< requestInAt d deposits (base with requestedBefore = soon) alice alice "late" 10.0 None
+  setTime soon
+  refused "funding at the request's requestedBefore" =<< tryFundRequest q late
+  times <- walletTimes d
+  onTime <- succeeded "a request" =<< requestInAt d deposits times alice alice "on time" 10.0 None
+  () <$ (succeeded "funding before the request's requestedBefore" =<< tryFundRequest q onTime)
 
 -- | The requester and the receiver each decline through the allocation request, and the executors withdraw it;
 -- each ends the request, reported as cancelled or rejected with nothing having been queued.

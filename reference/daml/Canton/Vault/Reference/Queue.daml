@@ -3,13 +3,14 @@ module Canton.Vault.Reference.Queue where
 
 import DA.List (dedup, sort, unique)
 import DA.Map qualified as Map
-import DA.Optional (isSome)
+import DA.Optional (fromOptional, isSome)
 import DA.TextMap qualified as TextMap
-import DA.Time (isLedgerTimeGE)
+import DA.Time (RelTime, addRelTime, isLedgerTimeGE, isLedgerTimeLT)
 
 import Canton.Api.Vault.V1 (fillOrderKey, requestFeeKey, requestPricingKey)
 import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Reference.Log
+import Canton.Vault.Reference.V1 (ReferencePrice(..))
 
 import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.HoldingV2 qualified as V2
@@ -17,6 +18,23 @@ import Splice.Api.Token.AllocationV2 qualified as V2
 import Splice.Api.Token.AllocationInstructionV2 qualified as V2
 import Splice.Api.Token.AllocationRequestV2 qualified as AR
 import Splice.TokenStandard.Utils
+
+-- | The id every request is queued under: its period is known only once a price is struck after its `requestedBefore`.
+queuedRequestId : Int
+queuedRequestId = 0
+
+-- | A request's escrow deadline, the requester's or its `requestedBefore` plus the window, once its times are checked.
+requestDeadline : RelTime -> Time -> Time -> Optional Time -> Update Time
+requestDeadline window requestedAt requestedBefore deadline = do
+  started <- isLedgerTimeGE requestedAt
+  require "the request's requestedAt is not after the ledger time" started
+  open <- isLedgerTimeLT requestedBefore
+  require "the request is made before its requestedBefore" open
+  let latest = addRelTime requestedBefore window
+      chosen = fromOptional latest deadline
+  require "the deadline is after the request's requestedBefore" (chosen > requestedBefore)
+  require "the deadline is within the vault's settlement window" (chosen <= latest)
+  pure chosen
 
 -- | The settlement id every allocation for a request to the vault carries, beside a contract id naming the request.
 requestSettlementId : Text -> Text
@@ -67,8 +85,6 @@ template RequestAllocations
     amount : Decimal
       -- ^ The underlying deposited, or the shares redeemed.
     minOut : Optional Decimal
-    epoch : Int
-      -- ^ The period the request was made in, which is its id.
     anchor : ContractId RequestAnchor
     settlement : V2.SettlementInfo
     escrow : V2.AllocationSpecification
@@ -77,17 +93,17 @@ template RequestAllocations
       -- ^ The receiver's authorization, exactly as it must be allocated.
     requestedAt : Time
     fundBy : Time
-      -- ^ The end of the request's period: allocations are bound before it, so none is made knowing the price.
+      -- ^ The request's `requestedBefore`: allocations are bound before it, so none is made knowing the price.
   where
     signatory vaultRegistrar
     observer requester, receiver, executors
 
     choice RequestAllocations_Expire : ()
-      -- ^ Drop a request whose allocations were not bound in its period.
+      -- ^ Drop a request whose allocations were not bound before its `requestedBefore`.
       controller vaultRegistrar
       do
         over <- isLedgerTimeGE fundBy
-        require "the request's period has ended" over
+        require "the request's requestedBefore has passed" over
         endUnfunded this [vaultRegistrar] CR_Expired
 
     interface instance AR.AllocationRequest for RequestAllocations where
@@ -121,7 +137,7 @@ endUnfunded r actors reason = do
   archive r.anchor
   report r.vaultRegistrar r.vaultId [Report with
     owner = r.escrow.authorizer; receiver = r.authorization.authorizer; actors; meta = emptyMetadata
-    event = RequestClosed with request = RequestRef r.epoch r.label; amount = 0.0; reason]
+    event = RequestClosed with request = RequestRef queuedRequestId r.label; amount = 0.0; reason]
 
 -- | Refuses an allocation that is not exactly the one requested, under the request's own settlement.
 requireRequested : Text -> Party -> V2.SettlementInfo -> V2.AllocationSpecification -> ContractId V2.Allocation -> Update ()
@@ -204,7 +220,7 @@ getContractIds key context = case TextMap.lookup key context.values of
   None -> pure []
   v -> fail $ "Failed to decode context value for '" <> key <> "': " <> show v
 
--- | The price struck when a period opened, kept so requests from the period before can still be filled at it.
+-- | The price struck when a period opened, kept so requests from the periods before can still be filled at it.
 template PeriodPrice
   with
     vaultId : Text
@@ -212,6 +228,10 @@ template PeriodPrice
     executors : [Party]
     epoch : Int
       -- ^ The period this price opened.
+    validFrom : Time
+      -- ^ When the period opened.
+    previousValidFrom : Time
+      -- ^ When the period before it opened.
     totalShares : Decimal
     totalAssets : Decimal
     allotments : [(Int, Decimal)]
@@ -219,6 +239,22 @@ template PeriodPrice
   where
     signatory vaultRegistrar
     observer executors
+
+-- | When a period opened and the one before it, so a fill can tell the first price struck after a request.
+data Opening = Opening with
+    epoch : Int
+    validFrom : Time
+    previousValidFrom : Optional Time
+
+openingOf : PeriodPrice -> Opening
+openingOf p = Opening with epoch = p.epoch; validFrom = p.validFrom; previousValidFrom = Some p.previousValidFrom
+
+-- | The first period opened at or after the time: it opened then or later, and the one before it earlier.
+pricedEpoch : Time -> [Opening] -> Update Int
+pricedEpoch t openings =
+  case [o.epoch | o <- openings, o.validFrom >= t, optional True (< t) o.previousValidFrom] of
+    e :: _ -> pure e
+    [] -> fail "no period named opened first at or after the request's requestedBefore"
 
 -- | The opening totals of the first period after a request's that could fill it: one that allotted its period a share,
 -- or the one right after for a vault that fills every request whole. Those stored for an earlier one, or the current.
@@ -244,3 +280,20 @@ struckFor requestEpoch currentEpoch current prices
       p :: _ -> pure (p.totalShares, p.totalAssets)
       [] -> fail ("no price struck for period " <> show (requestEpoch + 1))
 
+priceOpening : ReferencePrice -> Opening
+priceOpening p = Opening with epoch = p.epoch; validFrom = p.validFrom; previousValidFrom = p.previousValidFrom
+
+-- | Opens a queued vault's next period, keeping the price it strikes for requests filled late.
+openQueued : ReferencePrice -> Update (ContractId ReferencePrice)
+openQueued next = do
+  _ <- create PeriodPrice with
+    vaultId = next.vaultId
+    vaultRegistrar = next.vaultRegistrar
+    executors = next.executors
+    epoch = next.epoch
+    validFrom = next.validFrom
+    previousValidFrom = optional next.validFrom identity next.previousValidFrom
+    totalShares = next.totalShares
+    totalAssets = next.totalAssets
+    allotments = next.allotments
+  create next

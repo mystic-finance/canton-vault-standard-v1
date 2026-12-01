@@ -25,7 +25,7 @@ setupOracleVault = do
   oracle <- allocateParty "oracle"
   Some vault <- queryContractId f.registrar f.vaultTemplateCid
   vaultTemplateCid <- submit (actAs [f.registrar, f.custodian]) $
-    archiveCmd f.vaultTemplateCid *> createCmd vault with pricing = OraclePricing with oracle; latest = None; maxAge = days 1
+    archiveCmd f.vaultTemplateCid *> createCmd vault with pricing = OraclePricing with oracle; maxAge = days 1
   let f' = f with vaultTemplateCid; vaultCid = toInterfaceContractId vaultTemplateCid
   pure (f', oracle)
 
@@ -36,46 +36,48 @@ attest f oracle pricePerShare effectiveAt attestationId = submit oracle do
     pricePerShare; effectiveAt; attestationId
 
 -- | Close the period and open the next on the evidence, as the given parties.
-rollOn : [Party] -> Fixture -> ContractId ReferenceVault -> PriceEvidence -> Script (Either SubmitError (ContractId ReferenceVault))
-rollOn parties f vaultCid evidence = do
+rollOn : [Party] -> Fixture -> ContractId ReferencePrice -> PriceEvidence -> Script (Either SubmitError (ContractId ReferencePrice))
+rollOn parties f priceCid evidence = do
   flows <- query @PeriodFlow f.registrar
   now <- getTime
-  closed <- closePeriod f vaultCid
+  closed <- closePeriod f priceCid
   trySubmit (actAs parties) do
     exerciseCmd closed ClosedPeriod_Open with
       flowCids = map fst flows; evidence; validUntil = addRelTime now (hours 2)
 
-rollAttested : Fixture -> ContractId ReferenceVault -> ContractId RateAttestation -> Script (Either SubmitError (ContractId ReferenceVault))
-rollAttested f vaultCid = rollOn [f.registrar] f vaultCid . Attestation
+rollAttested : Fixture -> ContractId ReferencePrice -> ContractId RateAttestation -> Script (Either SubmitError (ContractId ReferencePrice))
+rollAttested f priceCid = rollOn [f.registrar] f priceCid . Attestation
 
-redeemFrom : Fixture -> ContractId ReferenceVault -> Decimal -> Script (Either SubmitError VaultActionResult)
-redeemFrom f vaultCid shares = do
+redeemFrom : Fixture -> ContractId ReferencePrice -> Decimal -> Script (Either SubmitError VaultActionResult)
+redeemFrom f priceCid shares = do
   held <- query @ShareHolding f.alice
   pool <- query @MockHolding f.custodian
-  ds <- disclosuresFor f vaultCid
+  ds <- disclosuresFor f priceCid
   poolDs <- poolDisclosures f
   trySubmit (actAs f.alice <> discloseMany (ds <> poolDs)) do
-    exerciseCmd (toInterfaceContractId vaultCid : ContractId Vault) Vault_Redeem with
-      shares; receiver = basicAccount f.alice; owner = basicAccount f.alice; minAssetsOut = None; actors = [f.alice]
+    exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId priceCid; shares; receiver = basicAccount f.alice; owner = basicAccount f.alice; minAssetsOut = None; actors = [f.alice]
       extraArgs = redeemArgs f (map (toInterfaceContractId . fst) pool) (map fst held)
 
 -- | The roll prices the vault at the oracle's word, and the view says whose word it is.
 attestedRollPricesTheVault : Script ()
 attestedRollPricesTheVault = script do
   (f, oracle) <- setupOracleVault
-  Some before <- queryContractId f.registrar f.vaultTemplateCid
-  (view (toInterface @Vault before)).rate === Rate with asOf = before.rateValidFrom; accrual = None; inputs = []
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  Some before <- queryContractId f.registrar f.priceCid
+  (view (toInterface @VaultPrice before)).rate === Rate with asOf = before.validFrom; accrual = None; inputs = []
+  _ <- deposit f f.priceCid f.alice 100.0
   now <- getTime
   a <- attest f oracle 1.5 now "nav-1"
-  Right rolled <- rollAttested f f.vaultTemplateCid a
-  Some vault <- queryContractId f.registrar rolled
-  let v = view (toInterface @Vault vault)
-  v.rate === Rate with
-    asOf = vault.rateValidFrom; accrual = None
+  Right rolled <- rollAttested f f.priceCid a
+  Some price <- queryContractId f.registrar rolled
+  Some vault <- queryContractId f.registrar f.vaultTemplateCid
+  let p = view (toInterface @VaultPrice price)
+      v = view (toInterface @Vault vault)
+  p.rate === Rate with
+    asOf = price.validFrom; accrual = None
     inputs = [PriceInput with authority = oracle; subject = "reference-1"; effectiveAt = now; attestationId = "nav-1"]
-  v.totalShares === 100.0
-  v.totalAssets === 150.0
+  p.totalShares === 100.0
+  p.totalAssets === 150.0
   (v.virtualShares, v.virtualAssets) === (0.0000000001, 0.0000000001)
 
 -- | Reads the vault's on-ledger conversions, which only its stakeholders can call.
@@ -88,12 +90,13 @@ template ConvertProbe
     choice ConvertProbe_Convert : (Decimal, Decimal)
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         shares : Decimal
         assets : Decimal
       controller registrar
       do
         vault <- fetch vaultCid
-        (,) <$> convertToAssets vault shares <*> convertToShares vault assets
+        (,) <$> convertToAssets vault priceCid shares <*> convertToShares vault priceCid assets
 
 -- | A wallet pricing an attested vault from its view's totals gets what the vault computes on-ledger, whatever
 -- the attested price rounds to.
@@ -101,24 +104,26 @@ viewPricesAsTheVaultDoes : Script ()
 viewPricesAsTheVaultDoes = script do
   forA_ [1.2345678901, 0.9999999999, 3.0000000007] $ \price -> do
     (f, oracle) <- setupOracleVault
-    _ <- deposit f f.vaultTemplateCid f.alice 101.0
+    _ <- deposit f f.priceCid f.alice 101.0
     now <- getTime
-    Right rolled <- rollAttested f f.vaultTemplateCid =<< attest f oracle price now "nav-1"
-    Some vault <- queryContractId f.registrar rolled
-    let v = view (toInterface @Vault vault)
+    Right rolled <- rollAttested f f.priceCid =<< attest f oracle price now "nav-1"
+    Some price <- queryContractId f.registrar rolled
+    Some vault <- queryContractId f.registrar f.vaultTemplateCid
+    let p = view (toInterface @VaultPrice price)
+        v = view (toInterface @Vault vault)
     forA_ [1.0, 33.3333333333, 101.0] $ \x -> do
       (onAssets, onShares) <- submit f.registrar do
         createAndExerciseCmd (ConvertProbe with registrar = f.registrar) ConvertProbe_Convert with
-          vaultCid = toInterfaceContractId rolled; shares = x; assets = x
-      (onAssets, onShares) === (mulDivDown x (v.totalAssets + v.virtualAssets) (v.totalShares + v.virtualShares), mulDivDown x (v.totalShares + v.virtualShares) (v.totalAssets + v.virtualAssets))
+          vaultCid = f.vaultCid; priceCid = toInterfaceContractId rolled; shares = x; assets = x
+      (onAssets, onShares) === (mulDivDown x (p.totalAssets + v.virtualAssets) (p.totalShares + v.virtualShares), mulDivDown x (p.totalShares + v.virtualShares) (p.totalAssets + v.virtualAssets))
 
 -- | Assets outside the pool are priced but not paid out: redemptions are paid while the pool lasts.
 instantRedemptionsArePaidWhileThePoolLasts : Script ()
 instantRedemptionsArePaidWhileThePoolLasts = script do
   (f, oracle) <- setupOracleVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
   now <- getTime
-  Right rolled <- rollAttested f f.vaultTemplateCid =<< attest f oracle 1.5 now "nav-1"
+  Right rolled <- rollAttested f f.priceCid =<< attest f oracle 1.5 now "nav-1"
   Right first <- redeemFrom f rolled 50.0
   first.assets === 74.9999999999
   failsWith "'available' is less than 'transfer.amount'" =<< redeemFrom f rolled 50.0
@@ -134,21 +139,22 @@ template ExitProbe
     choice ExitProbe_Max : (Decimal, Decimal)
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         party : Party
         extraArgs : ExtraArgs
       controller registrar
       do
         vault <- fetch vaultCid
-        (,) <$> maxWithdraw vault (basicAccount party) extraArgs <*> maxRedeem vault (basicAccount party) extraArgs
+        (,) <$> maxWithdraw vault priceCid (basicAccount party) extraArgs <*> maxRedeem vault priceCid (basicAccount party) extraArgs
 
 -- | Alice's most withdrawable assets and redeemable shares, naming her shares and the pool.
-maxExits : Fixture -> ContractId ReferenceVault -> Script (Decimal, Decimal)
-maxExits f vaultCid = do
+maxExits : Fixture -> ContractId ReferencePrice -> Script (Decimal, Decimal)
+maxExits f priceCid = do
   held <- query @ShareHolding f.alice
   pool <- query @MockHolding f.custodian
   submit (actAs [f.registrar, f.custodian]) do
     createAndExerciseCmd (ExitProbe with registrar = f.registrar; custodian = f.custodian) ExitProbe_Max with
-      vaultCid = toInterfaceContractId vaultCid; party = f.alice
+      vaultCid = f.vaultCid; priceCid = toInterfaceContractId priceCid; party = f.alice
       extraArgs = redeemArgs f (map (toInterfaceContractId . fst) pool) (map fst held)
 
 -- | An oracle-priced vault's exits are capped at what the pool can pay, so a withdrawal or redemption at the
@@ -156,9 +162,9 @@ maxExits f vaultCid = do
 maxExitsAreWhatThePoolCanPay : Script ()
 maxExitsAreWhatThePoolCanPay = script do
   (f, oracle) <- setupOracleVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
   now <- getTime
-  Right rolled <- rollAttested f f.vaultTemplateCid =<< attest f oracle 1.5 now "nav-1"
+  Right rolled <- rollAttested f f.priceCid =<< attest f oracle 1.5 now "nav-1"
   (withdrawMax, redeemMax) <- maxExits f rolled
   (withdrawMax, redeemMax) === (100.0, 66.6666666666)
   failsWith "'available' is less than 'transfer.amount'" =<< redeemFrom f rolled 100.0
@@ -170,7 +176,7 @@ attestationFromAnotherPartyIsRefused = script do
   (f, _) <- setupOracleVault
   mallory <- allocateParty "mallory"
   now <- getTime
-  failsWith "attestation.oracle" =<< rollAttested f f.vaultTemplateCid =<< attest f mallory 1.5 now "nav-1"
+  failsWith "attestation.oracle" =<< rollAttested f f.priceCid =<< attest f mallory 1.5 now "nav-1"
 
 attestationForAnotherVaultIsRefused : Script ()
 attestationForAnotherVaultIsRefused = script do
@@ -180,7 +186,7 @@ attestationForAnotherVaultIsRefused = script do
     createCmd RateAttestation with
       oracle; vaultRegistrar = f.registrar; vaultId = "reference-2"
       pricePerShare = 1.5; effectiveAt = now; attestationId = "nav-1"
-  failsWith "attestation.vaultId" =<< rollAttested f f.vaultTemplateCid other
+  failsWith "attestation.vaultId" =<< rollAttested f f.priceCid other
 
 -- | An attestation addressed to anyone but the vault's registrar is refused, even one the roll could use.
 attestationForAnotherRegistrarIsRefused : Script ()
@@ -193,7 +199,7 @@ attestationForAnotherRegistrarIsRefused = script do
       pricePerShare = 1.5; effectiveAt = now; attestationId = "nav-1"
   Some d <- queryDisclosure oracle other
   flows <- query @PeriodFlow f.registrar
-  closed <- closePeriod f f.vaultTemplateCid
+  closed <- closePeriod f f.priceCid
   failsWith "attestation.vaultRegistrar" =<< trySubmit (actAs f.registrar <> discloseMany [d]) do
     exerciseCmd closed ClosedPeriod_Open with
       flowCids = map fst flows; evidence = Attestation other; validUntil = addRelTime now (hours 2)
@@ -205,7 +211,7 @@ staleAttestationIsRefused = script do
   now <- getTime
   a <- attest f oracle 1.0 now "nav-1"
   passTime (days 2)
-  failsWith "the attested price is recent enough" =<< rollAttested f f.vaultTemplateCid a
+  failsWith "the attested price is recent enough" =<< rollAttested f f.priceCid a
 
 -- | A roll uses its attestation up, so the next roll cannot price from it again.
 attestationIsUsedOnce : Script ()
@@ -213,7 +219,7 @@ attestationIsUsedOnce = script do
   (f, oracle) <- setupOracleVault
   now <- getTime
   a <- attest f oracle 1.0 now "nav-1"
-  Right rolled <- rollAttested f f.vaultTemplateCid a
+  Right rolled <- rollAttested f f.priceCid a
   failsWith "NotActive" =<< rollAttested f rolled a
 
 -- | Each attestation must be newer than the one the price rests on; one taken at the same instant is not.
@@ -222,7 +228,7 @@ attestationOlderThanTheLastIsRefused = script do
   (f, oracle) <- setupOracleVault
   now <- getTime
   passTime (hours 1)
-  Right rolled <- rollAttested f f.vaultTemplateCid =<< attest f oracle 1.0 now "nav-2"
+  Right rolled <- rollAttested f f.priceCid =<< attest f oracle 1.0 now "nav-2"
   failsWith "the attestation is newer than the last" =<< rollAttested f rolled =<< attest f oracle 1.0 now "nav-2b"
   Some closedAgain <- (fmap fst . headOf) <$> query @ClosedPeriod f.registrar
   Right reopened <- trySubmit f.registrar (exerciseCmd closedAgain ClosedPeriod_Reopen)
@@ -235,7 +241,7 @@ attestationFromTheFutureIsRefused = script do
   (f, oracle) <- setupOracleVault
   now <- getTime
   failsWith "the attested price is not from the future" =<<
-    rollAttested f f.vaultTemplateCid =<< attest f oracle 1.0 (addRelTime now (hours 1)) "nav-1"
+    rollAttested f f.priceCid =<< attest f oracle 1.0 (addRelTime now (hours 1)) "nav-1"
   Some closed <- (fmap fst . headOf) <$> query @ClosedPeriod f.registrar
   Right reopened <- trySubmit f.registrar (exerciseCmd closed ClosedPeriod_Reopen)
   Right _ <- rollAttested f reopened =<< attest f oracle 1.0 now "nav-2"
@@ -244,25 +250,25 @@ attestationFromTheFutureIsRefused = script do
 evidenceMustMatchThePricing : Script ()
 evidenceMustMatchThePricing = script do
   (f, oracle) <- setupOracleVault
-  failsWith "the vault is priced by its oracle" =<< rollOn [f.registrar] f f.vaultTemplateCid (PoolHoldings [])
+  failsWith "the vault is priced by its oracle" =<< rollOn [f.registrar] f f.priceCid (PoolHoldings [])
   pooled <- setupVault
   now <- getTime
   a <- submit oracle do
     createCmd RateAttestation with
       oracle; vaultRegistrar = pooled.registrar; vaultId = "reference-1"
       pricePerShare = 1.0; effectiveAt = now; attestationId = "nav-1"
-  failsWith "the vault is priced from its pool" =<< rollOn [pooled.registrar] pooled pooled.vaultTemplateCid (Attestation a)
+  failsWith "the vault is priced from its pool" =<< rollOn [pooled.registrar] pooled pooled.priceCid (Attestation a)
 
 -- | An attested price is held to the vault's limits like a measured one, and moves beyond them with the custodian.
 attestedPriceStaysWithinLimits : Script ()
 attestedPriceStaysWithinLimits = script do
   (f, oracle) <- setupOracleVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
   limited <- submit (actAs [f.registrar, f.custodian]) do
     exerciseCmd f.vaultTemplateCid ReferenceVault_SetPriceLimits with limits = lidoLimits
   now <- getTime
   a <- attest f oracle 1.5 now "nav-1"
-  failsWith "the price rises within the vault's limit" =<< rollAttested f limited a
+  failsWith "the price rises within the vault's limit" =<< rollAttested (withVault f limited) f.priceCid a
   Some closed <- (fmap fst . headOf) <$> query @ClosedPeriod f.registrar
   flows <- query @PeriodFlow f.registrar
   Right _ <- trySubmit (actAs [f.registrar, f.custodian]) do
@@ -276,7 +282,7 @@ attestedPriceBelowTheOffsetIsRefused = script do
   (f, oracle) <- setupOracleVault
   now <- getTime
   failsWith "the attested price values the vault at no less than nothing" =<<
-    rollAttested f f.vaultTemplateCid =<< attest f oracle 0.5 now "nav-1"
+    rollAttested f f.priceCid =<< attest f oracle 0.5 now "nav-1"
 
 -- | The registrar runs the vault, so it cannot also be the one attesting its price.
 registrarCannotBeItsOwnOracle : Script ()
@@ -285,7 +291,7 @@ registrarCannotBeItsOwnOracle = script do
   Some vault <- queryContractId f.registrar f.vaultTemplateCid
   failsWith "Template precondition violated" =<< trySubmit (actAs [f.registrar, f.custodian]) do
     createCmd vault with vaultId = "reference-2"; shareInstrument = vault.shareInstrument with id = "reference-2"
-                         pricing = OraclePricing with oracle = f.registrar; latest = None; maxAge = days 1
+                         pricing = OraclePricing with oracle = f.registrar; maxAge = days 1
 
 headOf : [a] -> Optional a
 headOf (x :: _) = Some x

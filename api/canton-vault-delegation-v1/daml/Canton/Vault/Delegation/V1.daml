@@ -61,6 +61,7 @@ template VaultDelegateAuth
       -- ^ `Vault_Deposit` from the owner's account.
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         assets : Decimal
         sender : Account
         receiver : Account
@@ -73,7 +74,7 @@ template VaultDelegateAuth
         requireCalledBy this actors
         requireVault this vaultCid
         requireOwned this sender
-        result <- exercise vaultCid Vault_Deposit with assets; sender; receiver; minSharesOut; actors = [owner, delegate]; extraArgs
+        result <- exercise vaultCid Vault_Deposit with priceCid; assets; sender; receiver; minSharesOut; actors = [owner, delegate]; extraArgs
         left <- spend "deposit" depositAllowance result.assets
         next <- create this with depositAllowance = left
         pure (next, result)
@@ -82,6 +83,7 @@ template VaultDelegateAuth
       -- ^ `Vault_Mint` from the owner's account.
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         shares : Decimal
         sender : Account
         receiver : Account
@@ -94,7 +96,7 @@ template VaultDelegateAuth
         requireCalledBy this actors
         requireVault this vaultCid
         requireOwned this sender
-        result <- exercise vaultCid Vault_Mint with shares; sender; receiver; maxAssetsIn; actors = [owner, delegate]; extraArgs
+        result <- exercise vaultCid Vault_Mint with priceCid; shares; sender; receiver; maxAssetsIn; actors = [owner, delegate]; extraArgs
         left <- spend "deposit" depositAllowance result.assets
         next <- create this with depositAllowance = left
         pure (next, result)
@@ -103,6 +105,7 @@ template VaultDelegateAuth
       -- ^ `Vault_Withdraw` of the owner's shares.
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         assets : Decimal
         from : Account
         receiver : Account
@@ -115,7 +118,7 @@ template VaultDelegateAuth
         requireCalledBy this actors
         requireVault this vaultCid
         requireOwned this from
-        result <- exercise vaultCid Vault_Withdraw with assets; owner = from; receiver; maxSharesIn; actors = [owner, delegate]; extraArgs
+        result <- exercise vaultCid Vault_Withdraw with priceCid; assets; owner = from; receiver; maxSharesIn; actors = [owner, delegate]; extraArgs
         left <- spend "redeem" redeemAllowance result.shares
         next <- create this with redeemAllowance = left
         pure (next, result)
@@ -124,6 +127,7 @@ template VaultDelegateAuth
       -- ^ `Vault_Redeem` of the owner's shares.
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         shares : Decimal
         from : Account
         receiver : Account
@@ -136,7 +140,7 @@ template VaultDelegateAuth
         requireCalledBy this actors
         requireVault this vaultCid
         requireOwned this from
-        result <- exercise vaultCid Vault_Redeem with shares; owner = from; receiver; minAssetsOut; actors = [owner, delegate]; extraArgs
+        result <- exercise vaultCid Vault_Redeem with priceCid; shares; owner = from; receiver; minAssetsOut; actors = [owner, delegate]; extraArgs
         left <- spend "redeem" redeemAllowance result.shares
         next <- create this with redeemAllowance = left
         pure (next, result)
@@ -150,6 +154,9 @@ template VaultDelegateAuth
         sender : Account
         receiver : Account
         minSharesOut : Optional Decimal
+        requestedAt : Time
+        requestedBefore : Time
+        deadline : Optional Time
         actors : [Party]
           -- ^ The parties calling the vault, among whom the delegate must be.
         extraArgs : ExtraArgs
@@ -159,7 +166,7 @@ template VaultDelegateAuth
         requireVault this (toInterfaceContractId vaultCid)
         requireOwned this sender
         left <- spend "deposit" depositAllowance assets
-        result <- exercise vaultCid Vault_RequestDeposit with label; assets; sender; receiver; minSharesOut; actors = [owner, delegate]; extraArgs
+        result <- exercise vaultCid Vault_RequestDeposit with label; assets; sender; receiver; minSharesOut; requestedAt; requestedBefore; deadline; actors = [owner, delegate]; extraArgs
         next <- create this with depositAllowance = left
         pure (next, result)
 
@@ -172,6 +179,9 @@ template VaultDelegateAuth
         from : Account
         receiver : Account
         minAssetsOut : Optional Decimal
+        requestedAt : Time
+        requestedBefore : Time
+        deadline : Optional Time
         actors : [Party]
           -- ^ The parties calling the vault, among whom the delegate must be.
         extraArgs : ExtraArgs
@@ -181,7 +191,7 @@ template VaultDelegateAuth
         requireVault this (toInterfaceContractId vaultCid)
         requireOwned this from
         left <- spend "redeem" redeemAllowance shares
-        result <- exercise vaultCid Vault_RequestRedeem with label; shares; owner = from; receiver; minAssetsOut; actors = [owner, delegate]; extraArgs
+        result <- exercise vaultCid Vault_RequestRedeem with label; shares; owner = from; receiver; minAssetsOut; requestedAt; requestedBefore; deadline; actors = [owner, delegate]; extraArgs
         next <- create this with redeemAllowance = left
         pure (next, result)
 

@@ -1,5 +1,5 @@
 -- | A minimal vault, independent of the reference: instant both ways, no fees, totals kept live on the contract,
--- which every action rewrites. Shares and the underlying are Splice test tokens.
+-- which every action rewrites and which is its own price. Shares and the underlying are Splice test tokens.
 module Canton.Vault.Testing.Minimal.Vault where
 
 import DA.Action (filterA, when)
@@ -66,22 +66,20 @@ template MinimalVault
       view = VaultView with
         vaultId; vaultRegistrar = registrar; custodian
         underlyingInstrument = underlying; shareInstrument = shares
-        totalShares; totalAssets; virtualShares = offset; virtualAssets = offset
-        rate = Rate with asOf = validFrom; accrual = None; inputs = []
+        virtualShares = offset; virtualAssets = offset
         depositFeeBps = 0; mintFeeBps = 0; withdrawFeeBps = 0; redeemFeeBps = 0
-        rateValidFrom = validFrom; rateValidUntil = validUntil
         meta = emptyMetadata
 
-      convertToShares a = pure (toShares this a)
-      convertToAssets s = pure (toAssets this s)
-      maxDeposit account _ = pure (if isNone account.owner then 0.0 else 1.0e27)
-      maxMint account _ = pure (if isNone account.owner then 0.0 else 1.0e27)
-      maxWithdraw account args = toAssets this <$> held this account args
-      maxRedeem account args = held this account args
-      previewDeposit a = pure (toShares this a)
-      previewMint s = pure (roundUp s (totalAssets + offset) (totalShares + offset))
-      previewWithdraw a = pure (roundUp a (totalShares + offset) (totalAssets + offset))
-      previewRedeem s = pure (toAssets this s)
+      convertToShares p a = toShares this a <$ ownPrice this p
+      convertToAssets p s = toAssets this s <$ ownPrice this p
+      maxDeposit p account _ = (if isNone account.owner then 0.0 else 1.0e27) <$ ownPrice this p
+      maxMint p account _ = (if isNone account.owner then 0.0 else 1.0e27) <$ ownPrice this p
+      maxWithdraw p account args = ownPrice this p >> toAssets this <$> held this account args
+      maxRedeem p account args = ownPrice this p >> held this account args
+      previewDeposit p a = toShares this a <$ ownPrice this p
+      previewMint p s = roundUp s (totalAssets + offset) (totalShares + offset) <$ ownPrice this p
+      previewWithdraw p a = roundUp a (totalShares + offset) (totalAssets + offset) <$ ownPrice this p
+      previewRedeem p s = toAssets this s <$ ownPrice this p
 
       vault_depositExtraObservers _ = []
       vault_mintExtraObservers _ = []
@@ -90,34 +88,45 @@ template MinimalVault
 
       vault_depositImpl self arg = orDelegated arg.actors arg.sender arg.extraArgs
         (\auth -> snd <$> exercise auth VaultDelegateAuth_Deposit with
-          vaultCid = self; assets = arg.assets; sender = arg.sender; receiver = arg.receiver; minSharesOut = arg.minSharesOut; actors = arg.actors; extraArgs = arg.extraArgs) do
+          vaultCid = self; priceCid = arg.priceCid; assets = arg.assets; sender = arg.sender; receiver = arg.receiver; minSharesOut = arg.minSharesOut; actors = arg.actors; extraArgs = arg.extraArgs) do
+        ownPrice this arg.priceCid
         let issued = toShares this arg.assets
         forA_ arg.minSharesOut $ \m -> when (issued < m) (fail vaultSlippageExceeded)
         enter this self arg.sender arg.receiver arg.actors arg.extraArgs arg.assets issued
 
       vault_mintImpl self arg = orDelegated arg.actors arg.sender arg.extraArgs
         (\auth -> snd <$> exercise auth VaultDelegateAuth_Mint with
-          vaultCid = self; shares = arg.shares; sender = arg.sender; receiver = arg.receiver; maxAssetsIn = arg.maxAssetsIn; actors = arg.actors; extraArgs = arg.extraArgs) do
+          vaultCid = self; priceCid = arg.priceCid; shares = arg.shares; sender = arg.sender; receiver = arg.receiver; maxAssetsIn = arg.maxAssetsIn; actors = arg.actors; extraArgs = arg.extraArgs) do
+        ownPrice this arg.priceCid
         let cost = roundUp arg.shares (totalAssets + offset) (totalShares + offset)
         forA_ arg.maxAssetsIn $ \m -> when (cost > m) (fail vaultSlippageExceeded)
         enter this self arg.sender arg.receiver arg.actors arg.extraArgs cost arg.shares
 
       vault_withdrawImpl self arg = orDelegated arg.actors arg.owner arg.extraArgs
         (\auth -> snd <$> exercise auth VaultDelegateAuth_Withdraw with
-          vaultCid = self; assets = arg.assets; from = arg.owner; receiver = arg.receiver; maxSharesIn = arg.maxSharesIn; actors = arg.actors; extraArgs = arg.extraArgs) do
+          vaultCid = self; priceCid = arg.priceCid; assets = arg.assets; from = arg.owner; receiver = arg.receiver; maxSharesIn = arg.maxSharesIn; actors = arg.actors; extraArgs = arg.extraArgs) do
+        ownPrice this arg.priceCid
         let burned = roundUp arg.assets (totalShares + offset) (totalAssets + offset)
         forA_ arg.maxSharesIn $ \m -> when (burned > m) (fail vaultSlippageExceeded)
         leave this self arg.owner arg.receiver arg.actors arg.extraArgs arg.assets burned
 
       vault_redeemImpl self arg = orDelegated arg.actors arg.owner arg.extraArgs
         (\auth -> snd <$> exercise auth VaultDelegateAuth_Redeem with
-          vaultCid = self; shares = arg.shares; from = arg.owner; receiver = arg.receiver; minAssetsOut = arg.minAssetsOut; actors = arg.actors; extraArgs = arg.extraArgs) do
+          vaultCid = self; priceCid = arg.priceCid; shares = arg.shares; from = arg.owner; receiver = arg.receiver; minAssetsOut = arg.minAssetsOut; actors = arg.actors; extraArgs = arg.extraArgs) do
+        ownPrice this arg.priceCid
         let paid = toAssets this arg.shares
         forA_ arg.minAssetsOut $ \m -> when (paid < m) (fail vaultSlippageExceeded)
         leave this self arg.owner arg.receiver arg.actors arg.extraArgs paid arg.shares
 
       vault_publicFetchImpl _ _ = pure (view (toInterface @Vault this))
-      vault_publicConvertToAssetsImpl _ arg = pure (toAssets this arg.shares)
+      vault_publicConvertToAssetsImpl _ arg = toAssets this arg.shares <$ ownPrice this arg.priceCid
+
+    interface instance VaultPrice for MinimalVault where
+      view = VaultPriceView with
+        vaultRegistrar = registrar; vaultId; totalShares; totalAssets
+        rate = Rate with asOf = validFrom; accrual = None; inputs = []
+        validFrom; validUntil; meta = emptyMetadata
+      vaultPrice_publicFetchImpl _ _ = pure (view (toInterface @VaultPrice this))
 
     choice MinimalVault_Roll : ContractId MinimalVault
       -- ^ Opens a new rate period.
@@ -148,6 +157,12 @@ template MinimalVault
         assets : Decimal
       controller registrar, optionalToList custodian.owner
       do create this with totalAssets = assets
+
+-- | Fails unless the price is this vault's, which is the vault contract itself.
+ownPrice : MinimalVault -> ContractId VaultPrice -> Update ()
+ownPrice v priceCid = do
+  p <- view <$> fetch priceCid
+  assertMsg "the price is another vault's" (p.vaultRegistrar == v.registrar && p.vaultId == v.vaultId)
 
 toShares, toAssets : MinimalVault -> Decimal -> Decimal
 toShares v a = roundDown a (v.totalShares + offset) (v.totalAssets + offset)

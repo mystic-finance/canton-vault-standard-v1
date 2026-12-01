@@ -9,21 +9,21 @@ import Canton.Vault.Test.Deposit
 import Canton.Vault.Test.Periods
 
 fixed : Fixture -> State
-fixed f = State with f; vaultCid = f.vaultTemplateCid; seed = 0
+fixed f = State with f; priceCid = f.priceCid; seed = 0
 
 rolled : State -> Script State
 rolled st = do
-  cid <- rollPeriod st.f st.vaultCid
-  pure st with vaultCid = cid
+  cid <- rollPeriod st.f st.priceCid
+  pure st with priceCid = cid
 
 rolledBeyond : State -> Script State
 rolledBeyond st = do
-  cid <- rollPeriodBeyondLimits st.f st.vaultCid
-  pure st with vaultCid = cid
+  cid <- rollPeriodBeyondLimits st.f st.priceCid
+  pure st with priceCid = cid
 
 totals : State -> Script (Decimal, Decimal)
 totals st = do
-  Some v <- queryContractId st.f.registrar st.vaultCid
+  Some v <- queryContractId st.f.registrar st.priceCid
   pure (v.totalShares, v.totalAssets)
 
 held : State -> Party -> Script Decimal

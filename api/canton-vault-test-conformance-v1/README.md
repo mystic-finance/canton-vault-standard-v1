@@ -18,7 +18,7 @@ APIs and `daml-script`. It knows nothing about any particular implementation.
 | `roundTripsDoNotProfit` | Depositing and redeeming, or minting and withdrawing, returns no more than went in. |
 | `maxLimitsAreExact` | Each max method's amount goes through and one unit more is refused. |
 | `lockedSharesAreNotRedeemed` | Shares under a lock that hasn't expired count as none in `maxRedeem` and `maxWithdraw`, and no instant exit burns them; a lock without an `expiresAt` counts as unexpired. |
-| `viewQuotesEveryPath` | A wallet quoting from the view alone, by the formulas `Vault` states, gets every read method's answer, midway through a period and with an accruing rate. |
+| `viewQuotesEveryPath` | A wallet quoting from the vault's view and its price's alone, by the formulas `Vault` states, gets every read method's answer, midway through a period and with an accruing rate. |
 | `slippageLimitsRefuseAndMoveNothing` | An action just past its limit fails with `vaultSlippageExceeded` and moves nothing. |
 | `actorsBeyondTheAccountAreRefused` | The actors must be exactly the sender's or owner's parties. |
 | `anAccountWithNoOwnerIsRefused` | An account with no owner is refused everywhere, and `maxDeposit`/`maxMint` are zero for it. |
@@ -26,11 +26,14 @@ APIs and `daml-script`. It knows nothing about any particular implementation.
 | `thePoolSitsInTheCustodianAccount` | The view's `custodian` account has an owner; a deposit, instant or queued, lands in it, and an instant redemption pays from it. |
 | `actionsMoveTheAccountsNamed` | Shares and payouts go to the accounts named. |
 | `nothingIsIssuedForNothing` | A deposit or mint that would issue no shares fails. |
-| `actionsFailWhenThePeriodEnds` | Every action fails at `rateValidUntil`. |
-| `publicReadsServeTheView` | `Vault_PublicFetch` returns the view; `Vault_PublicConvertToAssets` agrees with `convertToAssets`. |
+| `actionsFailWhenThePeriodEnds` | Every action fails at the price's `validUntil`. |
+| `publicReadsServeTheView` | `Vault_PublicFetch` and `VaultPrice_PublicFetch` return the views; `Vault_PublicConvertToAssets` agrees with `convertToAssets`. |
+| `pricesDoNotOverlap` | Opening the next period publishes a new price, which starts no later than it was published, and the last one is archived or ends before it starts. |
 | `instantActionsAreReported` | Each instant action is reported once, with what moved, to both accounts' parties and the actors. |
 | `queuedDirectionsHaveNoInstantPath` | A queued direction's previews fail, its maxes are zero and its instant actions fail. |
-| `requestsPublishTheirTerms` | A request publishes allocation requests under the vault's executors, committed no later than the period's end plus the window; the async view says when requests are priced, when their fee is fixed and how they share a shortfall. |
+| `requestsPublishTheirTerms` | A request publishes allocation requests under the vault's executors, committed until its `requestedBefore` plus the window; the async view says when requests are priced, when their fee is fixed and how they share a shortfall. |
+| `requestTimesAreChecked` | A request is refused if its `requestedAt` is after the ledger time, if it is made at or after its `requestedBefore`, or if its deadline is past the window or not after its `requestedBefore`; an earlier deadline it chooses is the one its allocations carry. |
+| `requestsAreFundedBeforeTheirRequestedBefore` | A request's funding is refused at its `requestedBefore`, and accepted before it. |
 | `requestsAreEndedByTheirParties` | The requester and the receiver can decline and the executors can withdraw, each reported with its close reason. |
 | `requestsAreFilled` | A funded request is pending until filled, and the receiver is paid. |
 | `minimumsAreHonoured` | A request whose minimum no fill can meet stays queued and pays nothing. |
@@ -52,13 +55,14 @@ of driving a vault that the standard leaves to you:
   deposit cap and an optional accrual), or returns `None` if you don't offer
   that configuration.
 - The `Deployment` it returns says who can read the vault on-ledger, finds the
-  vault as it stands, funds a party with the underlying, and serves the choice
-  context and disclosures your endpoint would serve for an entry or an exit.
-  An exit's context names all the account's shares, locked ones included.
-  It also rolls the rate period and, if you can, changes the vault's value from
-  outside, as yield or a loss would.
+  vault and its current price as they stand, funds a party with the underlying,
+  and serves the choice context and disclosures your endpoint would serve for
+  an entry or an exit, the vault and its price among them. An exit's context
+  names all the account's shares, locked ones included. It also ends the
+  price's period, no earlier than its `validUntil`, and opens the next, and, if
+  you can, changes the vault's value from outside, as yield or a loss would.
 - For a vault with a queued direction, `queue` makes allocations as a wallet
-  would, accepts a request's funding, fills, rejects, and names a party's
+  would, accepts a request's funding or returns the vault's refusal, fills, rejects, and names a party's
   requests for the pending methods. If you can, its `shortfall` opens a
   period able to pay only part of what is queued and fills as your fill order
   says. Each returns the transaction trees it submitted, so the suite can read

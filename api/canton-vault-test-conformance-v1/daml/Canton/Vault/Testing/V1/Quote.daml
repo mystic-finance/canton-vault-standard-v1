@@ -49,20 +49,20 @@ data Quote = Quote with
     redeem : Decimal
   deriving (Eq, Show)
 
--- | The view's `totalAssets` accrued to `t`, as `Accrual` states.
-accrued : VaultView -> Time -> Decimal
-accrued v t =
-  let dt = intToDecimal (convertRelTimeToMicroseconds (subTime t v.rate.asOf)) / 1000000.0
-  in if dt <= 0.0 then v.totalAssets else case v.rate.accrual of
-    None -> v.totalAssets
-    Some (AccrualSimple with ratePerSecond) -> v.totalAssets * (1.0 + ratePerSecond * dt)
-    Some (AccrualCompounding with ratePerSecond) -> v.totalAssets * exp (ratePerSecond * dt)
+-- | The price's `totalAssets` accrued to `t`, as `Accrual` states.
+accrued : VaultPriceView -> Time -> Decimal
+accrued p t =
+  let dt = intToDecimal (convertRelTimeToMicroseconds (subTime t p.rate.asOf)) / 1000000.0
+  in if dt <= 0.0 then p.totalAssets else case p.rate.accrual of
+    None -> p.totalAssets
+    Some (AccrualSimple with ratePerSecond) -> p.totalAssets * (1.0 + ratePerSecond * dt)
+    Some (AccrualCompounding with ratePerSecond) -> p.totalAssets * exp (ratePerSecond * dt)
 
--- | Every path quoted from the view at `t`, for `assets` in and `shares` out.
-quote : VaultView -> Time -> Decimal -> Decimal -> Quote
-quote v t assets shares =
-  let s = v.totalShares + v.virtualShares
-      a = accrued v t + v.virtualAssets
+-- | Every path quoted from the views at `t`, for `assets` in and `shares` out.
+quote : VaultView -> VaultPriceView -> Time -> Decimal -> Decimal -> Quote
+quote v p t assets shares =
+  let s = p.totalShares + v.virtualShares
+      a = accrued p t + v.virtualAssets
   in Quote with
     toShares = down assets s a
     toAssets = down shares a s

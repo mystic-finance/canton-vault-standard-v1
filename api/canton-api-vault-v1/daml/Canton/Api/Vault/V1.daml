@@ -3,9 +3,9 @@
 -- A vault accepts deposits of a single underlying instrument and issues share
 -- holdings against them. Shares are ordinary token standard holdings.
 --
--- Every vault implements `Vault`. Queued deposits and redemptions are in their
--- own packages, as are the event log and delegated access, and the types they
--- share are defined here.
+-- Every vault implements `Vault`, and prices each period with a `VaultPrice`.
+-- Queued deposits and redemptions are in their own packages, as are the event
+-- log and delegated access, and the types they share are defined here.
 module Canton.Api.Vault.V1 where
 
 import DA.Time (RelTime)
@@ -47,27 +47,28 @@ data PriceInput = PriceInput with
       -- ^ The authority's identifier for the price.
   deriving (Show, Eq, Serializable)
 
--- | Share price: `VaultView.totalAssets` plus `virtualAssets` over
--- `VaultView.totalShares` plus `virtualShares`, fixed for the period on the
--- view except as the accrual moves it.
+-- | Share price: `VaultPriceView.totalAssets` plus `VaultView.virtualAssets`
+-- over `VaultPriceView.totalShares` plus `VaultView.virtualShares`, fixed for
+-- the price's period except as the accrual moves it.
 data Rate = Rate with
     asOf : Time
       -- ^ The time the totals this rate prices were taken.
     accrual : Optional Accrual
       -- ^ The model by which assets accrue after `asOf`, if any. The vault and
-      -- off-ledger readers MUST both accrue `VaultView.totalAssets` by it, and
-      -- not `virtualAssets`.
+      -- off-ledger readers MUST both accrue `VaultPriceView.totalAssets` by it,
+      -- and not `virtualAssets`.
     inputs : [PriceInput]
       -- ^ The prices from outside the ledger the totals depend on. Empty when
       -- they are derived entirely from on-ledger state.
   deriving (Show, Eq, Serializable)
 
--- | Everything a wallet needs to quote a vault and decide whether to transact.
+-- | What a wallet needs to know about a vault apart from its price: its
+-- instruments, fees and settings.
 --
--- Wallets cannot call the read methods, so this view is the whole off-ledger
--- surface. Implementations serve it as a `created_event_blob` from an endpoint
--- published in the CNS metadata of `vaultRegistrar`, and wallets attach it as
--- an explicit disclosure.
+-- Wallets cannot call the read methods, so this view and the current
+-- `VaultPriceView` are the whole off-ledger surface. Implementations serve both
+-- as `created_event_blob`s from an endpoint published in the CNS metadata of
+-- `vaultRegistrar`, and wallets attach them as explicit disclosures.
 data VaultView = VaultView with
     vaultId : Text
       -- ^ The identifier of the vault, unique per registrar and stable across
@@ -83,23 +84,15 @@ data VaultView = VaultView with
       -- ^ The instrument the vault accepts. There is exactly one per vault.
     shareInstrument : InstrumentId
       -- ^ The instrument the vault issues, administered by `vaultRegistrar`.
-    totalShares : Decimal
-      -- ^ The shares in issue as of `rateValidFrom`: a snapshot, not a live
-      -- total.
-    totalAssets : Decimal
-      -- ^ The value of the vault's assets in the underlying as of
-      -- `rateValidFrom`, counting only assets that belong to this vault.
     virtualShares : Decimal
-      -- ^ The shares the vault counts on top of `totalShares` when it prices,
-      -- so a donation cannot profitably inflate the price against the next
-      -- depositor. MUST be `0.0000000001` times `10^k`, for a whole `k` of the
-      -- vault's choosing, `0` by default.
+      -- ^ The shares the vault counts on top of `VaultPriceView.totalShares`
+      -- when it prices, so a donation cannot profitably inflate the price
+      -- against the next depositor. MUST be `0.0000000001` times `10^k`, for a
+      -- whole `k` of the vault's choosing, `0` by default.
     virtualAssets : Decimal
-      -- ^ The assets the vault counts on top of `totalAssets` when it prices.
-      -- MUST be `0.0000000001`, the smallest amount a `Decimal` holds.
-    rate : Rate
-      -- ^ The share price, fixed for the period below. A rate with an accrual
-      -- still moves within the period, but its parameters do not.
+      -- ^ The assets the vault counts on top of `VaultPriceView.totalAssets`
+      -- when it prices. MUST be `0.0000000001`, the smallest amount a `Decimal`
+      -- holds.
     depositFeeBps : Int
       -- ^ The fee on `Vault_Deposit` and on deposit requests, in basis points
       -- of the assets paid in.
@@ -111,15 +104,35 @@ data VaultView = VaultView with
     redeemFeeBps : Int
       -- ^ The fee on `Vault_Redeem` and on redemption requests, in basis
       -- points of what the shares are worth.
-    rateValidFrom : Time
-      -- ^ The start of the period this rate applies to.
-    rateValidUntil : Time
-      -- ^ The end of the period. Actions MUST fail at or after this time,
-      -- until the vault publishes a new rate.
     meta : Metadata
       -- ^ Additional metadata specific to the vault, used for extensibility,
       -- and, for a vault open only to some parties, the evidence it accepts
       -- under `eligibilityKey`.
+  deriving (Show, Eq, Serializable)
+
+-- | A vault's price for one period: the totals it prices at, and the time they
+-- hold.
+data VaultPriceView = VaultPriceView with
+    vaultRegistrar : Party
+      -- ^ The registrar of the vault the price is for.
+    vaultId : Text
+      -- ^ The vault the price is for.
+    totalShares : Decimal
+      -- ^ The shares in issue as of `rate.asOf`: a snapshot, not a live total.
+    totalAssets : Decimal
+      -- ^ The value of the vault's assets in the underlying as of `rate.asOf`,
+      -- counting only assets that belong to this vault.
+    rate : Rate
+      -- ^ The share price, fixed for the period below. A rate with an accrual
+      -- still moves within the period, but its parameters do not.
+    validFrom : Time
+      -- ^ The start of the period. A vault MUST NOT create a price before
+      -- this time, so no one knows a price before its period starts.
+    validUntil : Time
+      -- ^ The end of the period. Instant actions MUST fail at or after this
+      -- time, until the vault publishes a new price.
+    meta : Metadata
+      -- ^ Additional metadata specific to the price, used for extensibility.
   deriving (Show, Eq, Serializable)
 
 -- | The key for eligibility: in the `VaultView` metadata, the evidence a vault
@@ -185,10 +198,10 @@ data AsyncView = AsyncView with
       -- ^ The parties who settle and cancel requests: the executors of the
       -- token standard settlement every request's allocations carry.
     settlementDeadlineWindow : RelTime
-      -- ^ How long a request's escrow stays committed after the end of its
-      -- period: the time the executors have to fill it. Until the deadline
-      -- only the executors can settle or cancel it; after it, the requester can
-      -- withdraw it.
+      -- ^ The longest a request's escrow stays committed after its
+      -- `requestedBefore`: the time the executors have to fill it. A requester
+      -- may set an earlier deadline. Until the deadline only the executors can
+      -- settle or cancel it; after it, the requester can withdraw it.
     meta : Metadata
       -- ^ The vault's request pricing, request fee and fill order, under
       -- `requestPricingKey`, `requestFeeKey` and `fillOrderKey`, and any
@@ -196,8 +209,11 @@ data AsyncView = AsyncView with
   deriving (Show, Eq, Serializable)
 
 -- | The `AsyncView` metadata key saying when a request's rate is struck. Free
--- text; recommended values are `"period-close"` and `"fulfilment"`. A vault
--- MUST set it, and MUST NOT strike a request's rate when the request is made.
+-- text; recommended values are `"period-close"`, the first price whose
+-- `validFrom` is at or after the request's `requestedBefore`, or the price when
+-- it is filled if that is worse for the requester, and `"fulfilment"`, the
+-- price when it is filled. A vault MUST set it, and MUST NOT strike a request's
+-- rate when the request is made.
 requestPricingKey : Text
 requestPricingKey = "canton-vault/request-pricing"
 
@@ -225,15 +241,20 @@ fillOrderKey = "canton-vault/fill-order"
 -- share accounting, limits and instant actions. Every conformant vault
 -- implements it, including vaults whose deposits or redemptions are queued.
 --
--- The read methods run on-ledger, and MUST agree with the published view: a
--- reader computing from the view gets the figures they return. Every quantity
--- MUST round in the vault's favour, in the direction given per method below,
--- and a deposit or mint that would issue zero shares MUST fail.
+-- Every read method and instant action names a `VaultPrice`, and prices at it.
+-- A vault MUST fail if the price is not one it published for itself, with its
+-- `vaultRegistrar` and `vaultId`.
 --
--- From the view, with `S` its `totalShares` plus `virtualShares` and `A` its
--- `totalAssets` accrued to the evaluation time plus `virtualAssets`, the read
--- methods MUST return, each product and quotient exact before it is rounded to
--- 10 decimals in the direction named:
+-- The read methods run on-ledger, and MUST agree with the published views: a
+-- reader computing from the vault's view and the price's gets the figures they
+-- return. Every quantity MUST round in the vault's favour, in the direction
+-- given per method below, and a deposit or mint that would issue zero shares
+-- MUST fail.
+--
+-- With `S` the price's `totalShares` plus the view's `virtualShares`, and `A`
+-- the price's `totalAssets` accrued to the evaluation time plus the view's
+-- `virtualAssets`, the read methods MUST return, each product and quotient
+-- exact before it is rounded to 10 decimals in the direction named:
 --
 -- * `convertToShares a = down (a * S / A)`, `convertToAssets s = down (s * A / S)`
 -- * `previewDeposit a = down (net depositFeeBps a * S / A)`
@@ -259,10 +280,11 @@ fillOrderKey = "canton-vault/fill-order"
 --
 -- Choices a vault adds for its own roles, such as filling requests or publishing
 -- a price, MUST NOT let a caller give itself a role or choose the outcome: their
--- controllers come from the vault contract or from an authorization the vault's
--- signatories created, or anyone may call them and what they produce follows
--- from the vault contract and the end of its period alone, not from the caller's
--- arguments, the contracts it supplies, or when it calls.
+-- controllers come from the vault's contracts or from an authorization the
+-- vault's signatories created, or anyone may call them and what they produce
+-- follows from the vault's contracts and the end of its price's period alone,
+-- not from the caller's arguments, the other contracts it supplies, or when it
+-- calls.
 --
 -- A delegate acts through the vault: it exercises the vault's choice as the
 -- actor, naming a `VaultDelegateAuth` (package `canton-vault-delegation-v1`)
@@ -278,11 +300,11 @@ interface Vault where
 
   -- | Shares that `assets` units of the underlying are worth, ignoring fees and
   -- limits. Rounds down.
-  convertToShares : Decimal -> Update Decimal
+  convertToShares : ContractId VaultPrice -> Decimal -> Update Decimal
 
   -- | Units of the underlying that `shares` are worth, ignoring fees and limits.
   -- Rounds down.
-  convertToAssets : Decimal -> Update Decimal
+  convertToAssets : ContractId VaultPrice -> Decimal -> Update Decimal
 
   -- | Most of the underlying one `Vault_Deposit` may pay in for the receiver
   -- account, after limits, capacity and eligibility. A deposit of no more MUST
@@ -292,12 +314,12 @@ interface Vault where
   -- A vault cannot look up what an account holds, so the answers below depend
   -- on the holdings named in `extraArgs`. A caller that names none gets the
   -- vault's own limit rather than theirs.
-  maxDeposit : Account -> ExtraArgs -> Update Decimal
+  maxDeposit : ContractId VaultPrice -> Account -> ExtraArgs -> Update Decimal
 
   -- | Most shares the receiver account may mint in one `Vault_Mint`, with the
   -- fee included in what counts against any limit. Exact, and zero, as for
   -- `maxDeposit`.
-  maxMint : Account -> ExtraArgs -> Update Decimal
+  maxMint : ContractId VaultPrice -> Account -> ExtraArgs -> Update Decimal
 
   -- | Most of the underlying the owner account's named share holdings can
   -- withdraw in one `Vault_Withdraw`, after the fee. A vault whose value can
@@ -307,37 +329,37 @@ interface Vault where
   -- expires once ledger time reaches its `expiresAt`; one without an
   -- `expiresAt` has not expired, since a vault can't see when the holding was
   -- created. Exact as for `maxDeposit`.
-  maxWithdraw : Account -> ExtraArgs -> Update Decimal
+  maxWithdraw : ContractId VaultPrice -> Account -> ExtraArgs -> Update Decimal
 
   -- | The owner account's named share holdings, capped as for `maxWithdraw`.
   -- A named holding under a lock that has not expired counts as none. Exact
   -- as for `maxDeposit`.
-  maxRedeem : Account -> ExtraArgs -> Update Decimal
+  maxRedeem : ContractId VaultPrice -> Account -> ExtraArgs -> Update Decimal
 
   -- | Shares `assets` would mint, including fees: what `Vault_Deposit` issues
   -- if exercised in the same transaction. Rounds down.
   --
   -- A vault that queues deposits MUST fail this method: a queued request is
   -- not priced when it is made.
-  previewDeposit : Decimal -> Update Decimal
+  previewDeposit : ContractId VaultPrice -> Decimal -> Update Decimal
 
   -- | Assets required to mint `shares`, including fees: what `Vault_Mint`
   -- takes if exercised in the same transaction. Rounds up.
   --
   -- A vault that queues deposits MUST fail this method.
-  previewMint : Decimal -> Update Decimal
+  previewMint : ContractId VaultPrice -> Decimal -> Update Decimal
 
   -- | Shares burned to withdraw `assets`, including fees: what
   -- `Vault_Withdraw` burns if exercised in the same transaction. Rounds up.
   --
   -- A vault that queues redemptions MUST fail this method.
-  previewWithdraw : Decimal -> Update Decimal
+  previewWithdraw : ContractId VaultPrice -> Decimal -> Update Decimal
 
   -- | Assets returned for `shares`, including fees: what `Vault_Redeem` pays
   -- if exercised in the same transaction. Rounds down.
   --
   -- A vault that queues redemptions MUST fail this method.
-  previewRedeem : Decimal -> Update Decimal
+  previewRedeem : ContractId VaultPrice -> Decimal -> Update Decimal
 
   vault_depositImpl : ContractId Vault -> Vault_Deposit -> Update VaultActionResult
   vault_mintImpl : ContractId Vault -> Vault_Mint -> Update VaultActionResult
@@ -363,6 +385,8 @@ interface Vault where
     -- Implementations MUST fail with `vaultSlippageExceeded`, changing
     -- nothing, if fewer than `minSharesOut` shares would be issued.
     with
+      priceCid : ContractId VaultPrice
+        -- ^ The vault's price the action is priced at.
       assets : Decimal
         -- ^ The units of the underlying to deposit.
       sender : Account
@@ -391,6 +415,8 @@ interface Vault where
     -- `vaultSlippageExceeded`, changing nothing, if more than `maxAssetsIn`
     -- would be taken.
     with
+      priceCid : ContractId VaultPrice
+        -- ^ The vault's price the action is priced at.
       shares : Decimal
         -- ^ The shares to issue.
       sender : Account
@@ -423,6 +449,8 @@ interface Vault where
     -- Implementations MUST fail with `vaultSlippageExceeded`, changing
     -- nothing, if more than `maxSharesIn` shares would be burned.
     with
+      priceCid : ContractId VaultPrice
+        -- ^ The vault's price the action is priced at.
       assets : Decimal
         -- ^ The units of the underlying to withdraw.
       owner : Account
@@ -451,6 +479,8 @@ interface Vault where
     -- `vaultSlippageExceeded`, changing nothing, if less than `minAssetsOut`
     -- would be paid.
     with
+      priceCid : ContractId VaultPrice
+        -- ^ The vault's price the action is priced at.
       shares : Decimal
         -- ^ The shares to burn.
       owner : Account
@@ -489,9 +519,37 @@ interface Vault where
     -- ^ `convertToAssets` of `shares`, for a party the vault is disclosed to.
     -- Refused as for `Vault_PublicFetch`. Rounds down.
     with
+      priceCid : ContractId VaultPrice
+        -- ^ The vault's price the conversion is priced at.
       shares : Decimal
         -- ^ The shares to convert.
       actors : [Party]
         -- ^ The parties executing the conversion.
     controller actors
     do vault_publicConvertToAssetsImpl this self arg
+
+--
+-- Price
+---------
+
+-- | An interface for a vault's price for one period. A vault publishes a new
+-- one for each period, and serves the current one from its endpoint beside its
+-- `VaultView`; every read method and instant action names it.
+--
+-- A vault's prices MUST NOT overlap: at no time are two of them valid, from
+-- their `validFrom` to their `validUntil`. A price may be a contract of its
+-- own, so that publishing it leaves the contract requests are made on
+-- untouched, or the vault contract itself.
+interface VaultPrice where
+  viewtype VaultPriceView
+
+  vaultPrice_publicFetchImpl : ContractId VaultPrice -> VaultPrice_PublicFetch -> Update VaultPriceView
+
+  nonconsuming choice VaultPrice_PublicFetch : VaultPriceView
+    -- ^ The price's view, for a party it is disclosed to. Refused as for
+    -- `Vault_PublicFetch`; what it returns MUST be its view.
+    with
+      actors : [Party]
+        -- ^ The parties executing the fetch.
+    controller actors
+    do vaultPrice_publicFetchImpl this self arg

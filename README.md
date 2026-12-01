@@ -20,8 +20,8 @@ transaction. A leg that comes back pending rather than completed mints nothing.
 Redemption is the reverse. The caller names the holdings funding each leg, in
 `extraArgs.context`, since a registry cannot search the ledger for them.
 
-Pricing is fixed for a rate period published on the vault's view, with optional
-linear or continuous accrual. Each vault takes its price from one source, set
+Pricing is fixed for a period, published on a price contract of its own beside
+the vault, with optional linear or continuous accrual. Each vault takes its price from one source, set
 when it is created: its pool, measured from the custodian's holdings at each
 roll, or an oracle, whose attestation of the price per share each roll uses up.
 An attestation must be the vault's oracle's, for this vault, not from the future
@@ -33,7 +33,8 @@ its deadlines, so an action prepared for external signing stays valid until its
 period ends.
 
 The choices are nonconsuming, so concurrent deposits do not contend on the vault
-contract. Each action records what it moved, and the registrar folds those in
+contract, and opening a period replaces the price contract and leaves the vault
+contract as it is. Each action records what it moved, and the registrar folds those in
 when it opens the next rate period, merging them as they accumulate so a roll
 stays small. Each action is also reported to the parties who took it and its
 receiver, through a log created and archived in the same transaction, as the
@@ -45,18 +46,20 @@ leaves nothing on the ledger.
 A queued vault takes a request instead of settling at once. The request names
 its terms, and the vault publishes the allocations it needs as the token
 standard's `AllocationRequest`: the requester's escrow and the receiver's
-authorization, each specified exactly, committed until the request's period ends
-plus the vault's window, and under the request's own settlement, so an allocation
-made for one request can settle no other. Wallets allocate as requested; the
-executors bind the allocations to the request before its period ends, so nobody
-funds a request after seeing its price, and a request left unfunded is dropped.
-The bound request is registrar-signed, and its id is the rate period it was made
-in.
+authorization, each specified exactly, committed until the request's
+`requestedBefore` plus the vault's window, or an earlier deadline the requester
+sets, and under the request's own settlement, so an allocation made for one
+request can settle no other. A request reads no price, so one prepared before a
+period opens still goes through after it. Wallets allocate as requested; the
+executors bind the allocations to the request before its `requestedBefore`, so
+nobody funds a request after seeing its price, and a request left unfunded is
+dropped. The bound request is registrar-signed, and every request takes the id
+`0`, since the period that prices it is known only once it opens.
 
-Once that period closes, executors fulfil requests in batches, settling both
-registries' legs in one transaction, at the price struck when the next period
-opened: everyone who requested in a period gets one price, which nobody knew
-when they requested. A request filled later than that gets the current price if
+Once a period opens at or after a request's `requestedBefore`, executors fulfil
+it in batches, settling both registries' legs in one transaction, at the price
+struck when that period opened: everyone whose `requestedBefore` falls in a
+period gets one price, which nobody knew when they requested. A request filled later than that gets the current price if
 it is worse for the requester, so a late fill never beats the market. A
 requester may set a minimum, below which the request is not filled.
 

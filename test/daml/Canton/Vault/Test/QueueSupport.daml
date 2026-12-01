@@ -29,6 +29,7 @@ template PathProbe
     choice Probe_Path : Decimal
       with
         vaultCid : ContractId V.Vault
+        priceCid : ContractId V.VaultPrice
         method : Text
         amount : Decimal
         party : Party
@@ -37,14 +38,14 @@ template PathProbe
       do
         vault <- fetch vaultCid
         let methods =
-              [ ("maxDeposit", V.maxDeposit vault (basicAccount party) extraArgs)
-              , ("maxMint", V.maxMint vault (basicAccount party) extraArgs)
-              , ("maxWithdraw", V.maxWithdraw vault (basicAccount party) extraArgs)
-              , ("maxRedeem", V.maxRedeem vault (basicAccount party) extraArgs)
-              , ("previewDeposit", V.previewDeposit vault amount)
-              , ("previewMint", V.previewMint vault amount)
-              , ("previewWithdraw", V.previewWithdraw vault amount)
-              , ("previewRedeem", V.previewRedeem vault amount) ]
+              [ ("maxDeposit", V.maxDeposit vault priceCid (basicAccount party) extraArgs)
+              , ("maxMint", V.maxMint vault priceCid (basicAccount party) extraArgs)
+              , ("maxWithdraw", V.maxWithdraw vault priceCid (basicAccount party) extraArgs)
+              , ("maxRedeem", V.maxRedeem vault priceCid (basicAccount party) extraArgs)
+              , ("previewDeposit", V.previewDeposit vault priceCid amount)
+              , ("previewMint", V.previewMint vault priceCid amount)
+              , ("previewWithdraw", V.previewWithdraw vault priceCid amount)
+              , ("previewRedeem", V.previewRedeem vault priceCid amount) ]
         case lookup method methods of
           Some read -> read
           None -> abort ("no such method: " <> method)
