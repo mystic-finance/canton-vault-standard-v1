@@ -4,7 +4,7 @@ module Canton.Vault.Testing.Minimal.Conforms where
 import DA.Action (void, when)
 import DA.Foldable (forA_)
 import DA.List (head)
-import DA.Optional (fromSome, optionalToList)
+import DA.Optional (fromSome, isNone, optionalToList)
 import DA.TextMap qualified as TextMap
 import DA.Time (addRelTime, hours)
 import Daml.Script
@@ -42,12 +42,16 @@ deployMinimal = do
       current = do
         vaults <- query @MinimalVault registrar
         pure (head [cid | (cid, v) <- vaults, v.vaultId == vaultId])
-      tokens party instrument account = do
+      tokensWhere keep party instrument account = do
         held <- query @Token party
-        forA [cid | (cid, t) <- held, t.holding.instrumentId == instrument, t.holding.account == account, t.holding.lock == None] $ \cid ->
+        forA [cid | (cid, t) <- held, t.holding.instrumentId == instrument, t.holding.account == account, keep t.holding.lock] $ \cid ->
           (cid,) . fromSome <$> queryDisclosure party cid
+      tokens = tokensWhere isNone
       owned instrument account = case account.owner of
         Some p -> tokens p instrument account
+        None -> pure []
+      allShares account = case account.owner of
+        Some p -> tokensWhere (const True) p shareInstrument account
         None -> pure []
       registryArgs = withRegistry rules
       ids cs = AV_List [AV_ContractId (coerceContractId c) | (c, _) <- cs]
@@ -71,7 +75,7 @@ deployMinimal = do
         extraArgs = registryArgs [(fundsKey, ids funds)]
         disclosures = vd :: rulesD :: map snd funds
     exit = \account -> do
-      held <- owned shareInstrument account
+      held <- allShares account
       paying <- tokens custodian underlying pool
       vd <- vaultDisclosed
       pure Prepared with
@@ -92,6 +96,14 @@ deployMinimal = do
       void $ submit (actAs [registrar, custodian]) (exerciseCmd cid MinimalVault_Revalue with assets = total)
     queue = None
     issue = None
+    lockShares = Some $ \party expiresAt expiresAfter -> do
+      let basicOf = Account with owner = Some party; provider = None; id = ""
+      held <- tokens party shareInstrument basicOf
+      forA_ held $ \(cid, _) -> do
+        Some t <- queryContractId party cid
+        let lock = Lock with
+              holders = [registrar]; expiresAt; expiresAfter; context = Some "conformance"
+        submit (actAs [party, registrar]) (archiveCmd cid *> createCmd t with holding = t.holding with lock = Some lock)
 
 -- | A test token in the party's basic account.
 mintToken : Party -> InstrumentId -> Decimal -> Script ()

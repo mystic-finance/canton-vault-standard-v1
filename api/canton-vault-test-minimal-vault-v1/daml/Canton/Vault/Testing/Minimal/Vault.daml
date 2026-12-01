@@ -2,11 +2,11 @@
 -- which every action rewrites. Shares and the underlying are Splice test tokens.
 module Canton.Vault.Testing.Minimal.Vault where
 
-import DA.Action (when)
+import DA.Action (filterA, when)
 import DA.Foldable (forA_)
 import DA.List (dedup)
 import DA.Numeric qualified as N
-import DA.Optional (isNone, isSome, optionalToList)
+import DA.Optional (isNone, isSome, optional, optionalToList)
 import DA.TextMap qualified as TextMap
 import DA.Time (addRelTime, convertRelTimeToMicroseconds, isLedgerTimeLT, subTime)
 
@@ -157,7 +157,13 @@ toAssets v s = roundDown s (v.totalAssets + offset) (v.totalShares + offset)
 held : MinimalVault -> Account -> ExtraArgs -> Update Decimal
 held v account args = do
   tokens <- forA (cidsAt sharesKey args : [ContractId Token]) fetch
-  pure (sum [t.holding.amount | t <- tokens, t.holding.account == account, t.holding.instrumentId == v.shares])
+  free <- filterA (fmap not . binds . (.holding.lock)) [t | t <- tokens, t.holding.account == account, t.holding.instrumentId == v.shares]
+  pure (sum [t.holding.amount | t <- free])
+
+-- | Whether a lock still binds: one whose `expiresAt` hasn't passed, or that has none.
+binds : Optional Lock -> Update Bool
+binds None = pure False
+binds (Some lock) = optional (pure True) isLedgerTimeLT lock.expiresAt
 
 requireOpen : MinimalVault -> Update ()
 requireOpen v = do
@@ -226,12 +232,14 @@ burnFrom _ _ remaining [] = assertMsg "the shares named cover the burn" (remaini
 burnFrom v owner remaining (cid :: rest) = if remaining <= 0.0 then pure () else do
   t <- fetch cid
   assertMsg "a share holding of the owner" (t.holding.account == owner && t.holding.instrumentId == v.shares)
-  archive cid
-  let taken = min remaining t.holding.amount
-  when (t.holding.amount > taken) do
-    _ <- create t with holding = t.holding with amount = t.holding.amount - taken
-    pure ()
-  burnFrom v owner (remaining - taken) rest
+  locked <- binds t.holding.lock
+  if locked then burnFrom v owner remaining rest else do
+    archive cid
+    let taken = min remaining t.holding.amount
+    when (t.holding.amount > taken) do
+      _ <- create t with holding = t.holding with amount = t.holding.amount - taken
+      pure ()
+    burnFrom v owner (remaining - taken) rest
 
 -- | Reports through a log created and archived in the same transaction.
 template MinimalLog

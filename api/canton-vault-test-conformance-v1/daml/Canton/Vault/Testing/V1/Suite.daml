@@ -17,6 +17,7 @@ properties =
   , ("conversionsBoundPreviews", conversionsBoundPreviews)
   , ("roundTripsDoNotProfit", roundTripsDoNotProfit)
   , ("maxLimitsAreExact", maxLimitsAreExact)
+  , ("lockedSharesAreNotRedeemed", lockedSharesAreNotRedeemed)
   , ("viewQuotesEveryPath", viewQuotesEveryPath)
   , ("slippageLimitsRefuseAndMoveNothing", slippageLimitsRefuseAndMoveNothing)
   , ("actorsWithoutTheAccountAreRefused", actorsWithoutTheAccountAreRefused)

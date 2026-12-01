@@ -49,6 +49,9 @@ interface VaultAsyncRedeem requires Vault where
   nonconsuming choice Vault_RequestRedeem : Vault_RequestRedeemResult
     -- ^ Queue a redemption of `shares` from `owner`, paying `receiver` the
     -- underlying at the rate the vault's request pricing gives it.
+    --
+    -- The vault's share registry MUST NOT let a holding under a lock that has
+    -- not expired fund the escrow.
     with
       label : Text
         -- ^ The requester's label for the request, which the vault's events

@@ -6,6 +6,7 @@
 -- the standard's interfaces, as a wallet would.
 module Canton.Vault.Testing.V1.Harness where
 
+import DA.Time (RelTime)
 import Daml.Script
 
 import Splice.Api.Token.MetadataV1
@@ -57,7 +58,8 @@ data Deployment = Deployment with
       -- account, naming its holdings of the underlying.
     exit : Account -> Script Prepared
       -- ^ The context for a withdrawal, redemption or redeem request from the
-      -- account, naming its shares and what the vault pays out from.
+      -- account, naming all its shares, locked ones included, and what the
+      -- vault pays out from.
     nextPeriod : Script [TransactionTree]
       -- ^ Ends the rate period and opens the next.
     changeValue : Optional (Decimal -> Script ())
@@ -71,6 +73,10 @@ data Deployment = Deployment with
       -- the vault's books, when the test environment can't complete a deposit
       -- through the vault; properties that need one to succeed are then
       -- skipped.
+    lockShares : Optional (Party -> Optional Time -> Optional RelTime -> Script ())
+      -- ^ Locks the party's shares in its basic account with the `expiresAt`
+      -- and `expiresAfter` given, as a lender or a vesting schedule would;
+      -- `None` if the share registry can't.
 
 -- | The executors' side of a vault's queue.
 data Queue = Queue with

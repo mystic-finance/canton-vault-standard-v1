@@ -546,7 +546,7 @@ payableFrom vault extraArgs = case vault.pricing of
   PoolPricing -> pure uncapped
   OraclePricing {} -> sumPool vault =<< getUnderlyingHoldings extraArgs.context
 
--- | Shares the account holds among the holdings named; unnamed ones do not count.
+-- | Shares the account holds among the holdings named; unnamed and locked ones do not count.
 heldShares : ReferenceVault -> ExtraArgs -> V2.Account -> Update Decimal
 heldShares vault extraArgs account = do
   holdingCids <- getShareHoldings extraArgs.context
@@ -557,8 +557,8 @@ heldShares vault extraArgs account = do
       isEqualR ("shareInstrument", vault.shareInstrument)
     require' ("holding.account", holding.account)
       isEqualR ("account", account)
-    require "share holding is unlocked" (holding.lock == None)
-    pure holding.amount
+    locked <- isLocked holding
+    pure (if locked then 0.0 else holding.amount)
   pure (sum amounts)
 
 -- | The pool's value now; only a vault that accrues reads the clock.
@@ -701,6 +701,8 @@ burnAcross instrumentId account remaining (cid :: rest) =
     then pure ()
     else do
       holding <- fetch cid
-      let take = min remaining holding.holding.amount
-      _ <- burnShares instrumentId account take cid
-      burnAcross instrumentId account (remaining - take) rest
+      locked <- isLocked holding.holding
+      if locked then burnAcross instrumentId account remaining rest else do
+        let take = min remaining holding.holding.amount
+        _ <- burnShares instrumentId account take cid
+        burnAcross instrumentId account (remaining - take) rest

@@ -17,6 +17,7 @@ APIs and `daml-script`. It knows nothing about any particular implementation.
 | `conversionsBoundPreviews` | Previews never beat the fee-free conversions. |
 | `roundTripsDoNotProfit` | Depositing and redeeming, or minting and withdrawing, returns no more than went in. |
 | `maxLimitsAreExact` | Each max method's amount goes through and one unit more is refused. |
+| `lockedSharesAreNotRedeemed` | Shares under a lock that hasn't expired count as none in `maxRedeem` and `maxWithdraw`, and no instant exit burns them; a lock without an `expiresAt` counts as unexpired. |
 | `viewQuotesEveryPath` | A wallet quoting from the view alone, by the formulas `Vault` states, gets every read method's answer, midway through a period and with an accruing rate. |
 | `slippageLimitsRefuseAndMoveNothing` | An action just past its limit fails with `vaultSlippageExceeded` and moves nothing. |
 | `actorsBeyondTheAccountAreRefused` | The actors must be exactly the sender's or owner's parties. |
@@ -53,6 +54,7 @@ of driving a vault that the standard leaves to you:
 - The `Deployment` it returns says who can read the vault on-ledger, finds the
   vault as it stands, funds a party with the underlying, and serves the choice
   context and disclosures your endpoint would serve for an entry or an exit.
+  An exit's context names all the account's shares, locked ones included.
   It also rolls the rate period and, if you can, changes the vault's value from
   outside, as yield or a loss would.
 - For a vault with a queued direction, `queue` makes allocations as a wallet
@@ -65,6 +67,8 @@ of driving a vault that the standard leaves to you:
   vault, for example a registry that needs the custodian's consent. It gives a
   party shares that your books count, and the properties that need a deposit to
   succeed are then skipped.
+- If your share registry can, `lockShares` locks a party's shares with the
+  `expiresAt` and `expiresAfter` given, as a lender or a vesting schedule would.
 
 Then, in a test package that depends on this one:
 

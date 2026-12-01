@@ -464,29 +464,24 @@ maxRedeemRejectsTheWrongInstrument = script do
       party = f.alice
       extraArgs = redeemArgs f [] [otherCid])
 
-maxRedeemRejectsALockedShareHolding : Script ()
-maxRedeemRejectsALockedShareHolding = script do
+maxRedeemLeavesOutALockedShareHolding : Script ()
+maxRedeemLeavesOutALockedShareHolding = script do
   f <- setupVault
   _ <- deposit f f.vaultTemplateCid f.alice 100.0
   aliceShares <- query @ShareHolding f.alice
   forA_ aliceShares $ \(cid, _) -> submit (actAs [f.alice, f.registrar]) (archiveCmd cid)
-  lockedCid <- submit (actAs [f.alice, f.registrar]) do
-    createCmd Token with
-      holding = V2.HoldingView with
-        account = basicAccount f.alice
-        instrumentId = f.shares
-        amount = 100.0
-        lock = Some V2.Lock with
-          holders = [f.registrar]
-          expiresAt = None
-          expiresAfter = None
-          context = None
-        meta = emptyMetadata
-  submitMustFail (actAs f.registrar) do
+  let shareOf amount lock = submit (actAs [f.alice, f.registrar]) do
+        createCmd Token with
+          holding = V2.HoldingView with
+            account = basicAccount f.alice; instrumentId = f.shares; amount; lock; meta = emptyMetadata
+  lockedCid <- shareOf 60.0 (Some V2.Lock with holders = [f.registrar]; expiresAt = None; expiresAfter = None; context = None)
+  freeCid <- shareOf 40.0 None
+  m <- submit (actAs f.registrar) do
     createAndExerciseCmd (MaxRedeemProbe with caller = f.registrar) (Probe_Run with
       vaultCid = f.vaultCid
       party = f.alice
-      extraArgs = redeemArgs f [] [lockedCid])
+      extraArgs = redeemArgs f [] [lockedCid, freeCid])
+  m === 40.0
 
 -- | Counting a redemption without its funding deposit would make the share count negative.
 rollRejectsNegativeShares : Script ()

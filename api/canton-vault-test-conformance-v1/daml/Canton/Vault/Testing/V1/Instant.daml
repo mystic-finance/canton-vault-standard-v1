@@ -5,7 +5,7 @@ import DA.Action (unless, when)
 import DA.Assert ((===))
 import DA.Foldable (forA_)
 import DA.Optional (isSome)
-import DA.Time (convertMicrosecondsToRelTime, convertRelTimeToMicroseconds, subTime)
+import DA.Time (addRelTime, convertMicrosecondsToRelTime, convertRelTimeToMicroseconds, days, subTime)
 import Daml.Script
 
 import Splice.Api.Token.HoldingV2
@@ -164,6 +164,46 @@ maxLimitsAreExact h = forA_ configs $ \config -> withHistory h config 31 $ \d ->
       [ plainConfig with depositCap = Some 500.0
       , plainConfig with depositFeeBps = 30; mintFeeBps = 30; withdrawFeeBps = 250; redeemFeeBps = 250; depositCap = Some 500.0
       , plainConfig ]
+
+-- | Shares under a lock that hasn't expired count as none, and no exit burns them; a lock without
+-- an `expiresAt` hasn't.
+lockedSharesAreNotRedeemed : Harness -> Script ()
+lockedSharesAreNotRedeemed h = withHistory h plainConfig 61 $ \d -> case d.lockShares of
+  None -> skip (h.name <> " can't lock shares")
+  Some _ | redemptionsQueued d -> skip "redemptions are queued"
+  Some lock -> do
+    now <- getTime
+    alice <- allocateParty "alice"
+    let me = basic alice
+    enter d alice "alice-locked" 100.0
+    lock alice (Some (addRelTime now (days 365))) None
+    locked <- sharesOf d alice me
+    enter d alice "alice-free" 40.0
+    free <- (\s -> s - locked) <$> sharesOf d alice me
+    ctx <- d.exit me
+    readVault d (MaxRedeem me) ctx.extraArgs >>= (=== free)
+    refused "a redemption reaching into locked shares" =<< perform d [alice] (Redeem (free + ulp) me me None)
+    _ <- succeeded "a redemption of the unlocked shares" =<< perform d [alice] (Redeem free me me None)
+    sharesOf d alice me >>= (=== locked)
+    ctx <- d.exit me
+    readVault d (MaxRedeem me) ctx.extraArgs >>= (=== 0.0)
+    readVault d (MaxWithdraw me) ctx.extraArgs >>= (=== 0.0)
+    refused "a withdrawal from locked shares" =<< perform d [alice] (Withdraw 1.0 me me None)
+    bob <- allocateParty "bob"
+    let bobs = basic bob
+    enter d bob "bob-expired" 50.0
+    lock bob (Some (addRelTime now (days (-1)))) None
+    expired <- sharesOf d bob bobs
+    ctx <- d.exit bobs
+    readVault d (MaxRedeem bobs) ctx.extraArgs >>= (=== expired)
+    _ <- succeeded "a redemption of shares whose lock has expired" =<< perform d [bob] (Redeem expired bobs bobs None)
+    carol <- allocateParty "carol"
+    let carols = basic carol
+    enter d carol "carol-after" 50.0
+    lock carol None (Some (days 1))
+    ctx <- d.exit carols
+    readVault d (MaxRedeem carols) ctx.extraArgs >>= (=== 0.0)
+    refused "a redemption from shares whose lock has no expiresAt" =<< perform d [carol] (Redeem 1.0 carols carols None)
 
 -- | Accruing rates, simple and compounding, one with fees.
 accrualConfigs : [VaultConfig]

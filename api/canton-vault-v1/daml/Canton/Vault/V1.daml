@@ -302,12 +302,16 @@ interface Vault where
   -- | Most of the underlying the owner account's named share holdings can
   -- withdraw in one `Vault_Withdraw`, after the fee. A vault whose value can
   -- sit outside its pool, such as one with an attested rate, also caps it at
-  -- what it can pay at once, as the contracts named in `extraArgs` show. Exact
-  -- as for `maxDeposit`.
+  -- what it can pay at once, as the contracts named in `extraArgs` show. A
+  -- named holding under a lock that has not expired counts as none. A lock
+  -- expires once ledger time reaches its `expiresAt`; one without an
+  -- `expiresAt` has not expired, since a vault can't see when the holding was
+  -- created. Exact as for `maxDeposit`.
   maxWithdraw : Account -> ExtraArgs -> Update Decimal
 
   -- | The owner account's named share holdings, capped as for `maxWithdraw`.
-  -- Exact as for `maxDeposit`.
+  -- A named holding under a lock that has not expired counts as none. Exact
+  -- as for `maxDeposit`.
   maxRedeem : Account -> ExtraArgs -> Update Decimal
 
   -- | Shares `assets` would mint, including fees: what `Vault_Deposit` issues
@@ -412,8 +416,9 @@ interface Vault where
     -- shares they cost from `owner`.
     --
     -- Implementations MUST move the underlying from the `custodian` account and
-    -- burn the shares in the same transaction, and MUST NOT burn shares against
-    -- a transfer that is still pending.
+    -- burn the shares in the same transaction, MUST NOT burn shares against a
+    -- transfer that is still pending, and MUST NOT burn shares from a holding
+    -- under a lock that has not expired, as `maxWithdraw` defines it.
     --
     -- Implementations MUST fail with `vaultSlippageExceeded`, changing
     -- nothing, if more than `maxSharesIn` shares would be burned.
