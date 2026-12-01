@@ -10,7 +10,7 @@ import Daml.Script
 
 import Splice.Api.Token.HoldingV2
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 import Canton.Vault.Testing.V1.Flow
 import Canton.Vault.Testing.V1.Harness
 import Canton.Vault.Testing.V1.Quote

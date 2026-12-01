@@ -10,7 +10,7 @@ info:
     registry, in the metadata of its CNS entry under
     `splice.lfdecentralizedtrust.org/registryUrls`, as the token standard's
     registry APIs are. A registrar serving it SHOULD list the vault packages it
-    implements, such as `canton-vault-v1`, in the `supportedApis` of its
+    implements, such as `canton-api-vault-v1`, in the `supportedApis` of its
     token metadata `getRegistryInfo` response.
   version: 0.1.0
 paths:

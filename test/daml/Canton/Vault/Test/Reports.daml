@@ -6,7 +6,7 @@ module Canton.Vault.Test.Reports where
 import DA.Optional (optionalToList)
 import Daml.Script
 
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.EventLog.V1
 
 -- | The arguments of every exercise of the choice in the tree.
 exercisesOf : forall t c r. (Template t, Choice t c r) => TransactionTree -> [c]

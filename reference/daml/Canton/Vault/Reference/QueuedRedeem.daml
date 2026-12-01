@@ -8,10 +8,10 @@ import DA.Optional (fromOptional, isNone, isSome)
 import DA.TextMap qualified as TextMap
 import DA.Time (RelTime, addRelTime, isLedgerTimeGE, isLedgerTimeLT)
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 import Canton.Vault.Delegation.V1
-import Canton.Vault.AsyncRedeem.V1
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.AsyncRedeem.V1
+import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Reference.Log
 import Canton.Vault.Reference.Math
 import Canton.Vault.Reference.V1

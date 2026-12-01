@@ -16,7 +16,7 @@ import Splice.Testing.Tokens.TestTokenV2.AccountConfig (accountConfigsContextKey
 import Splice.Testing.Tokens.TestTokenV2.Holding (Token(..))
 import Splice.Testing.Tokens.TestTokenV2.Util (tokenRulesContextKey)
 
-import Canton.Vault.V1 (Vault)
+import Canton.Api.Vault.V1 (Vault)
 import Canton.Vault.Testing.V1.Harness
 import Canton.Vault.Testing.V1.Read (refusedFor)
 import Canton.Vault.Testing.V1.Suite (conformance)

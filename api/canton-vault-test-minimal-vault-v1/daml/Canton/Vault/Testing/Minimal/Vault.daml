@@ -15,9 +15,9 @@ import Splice.Api.Token.HoldingV2
 import Splice.Api.Token.TransferInstructionV2
 import Splice.Testing.Tokens.TestTokenV2.Holding (Token(..))
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 import Canton.Vault.Delegation.V1
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.EventLog.V1
 
 -- | The context keys this vault reads: the sender's holdings, the owner's shares, and the pool paid out from.
 fundsKey, sharesKey, poolKey : Text

@@ -7,9 +7,9 @@ import DA.Optional (fromOptional, isNone, isSome, optionalToList)
 import DA.TextMap qualified as TextMap
 import DA.Time (RelTime, addRelTime, isLedgerTimeLT, seconds)
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 import Canton.Vault.Delegation.V1
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Reference.Log
 import Canton.Vault.Reference.Math
 import Canton.Vault.Reference.Share

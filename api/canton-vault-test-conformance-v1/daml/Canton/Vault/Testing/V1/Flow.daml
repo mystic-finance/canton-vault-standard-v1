@@ -11,9 +11,9 @@ import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.HoldingV2
 import Splice.Api.Token.AllocationRequestV2
 
-import Canton.Vault.V1
-import Canton.Vault.AsyncDeposit.V1
-import Canton.Vault.AsyncRedeem.V1
+import Canton.Api.Vault.V1
+import Canton.Api.Vault.AsyncDeposit.V1
+import Canton.Api.Vault.AsyncRedeem.V1
 import Canton.Vault.Testing.V1.Harness
 import Canton.Vault.Testing.V1.Read
 

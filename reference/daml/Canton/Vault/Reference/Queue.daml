@@ -7,8 +7,8 @@ import DA.Optional (isSome)
 import DA.TextMap qualified as TextMap
 import DA.Time (isLedgerTimeGE)
 
-import Canton.Vault.V1 (fillOrderKey, requestFeeKey, requestPricingKey)
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.V1 (fillOrderKey, requestFeeKey, requestPricingKey)
+import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Reference.Log
 
 import Splice.Api.Token.MetadataV1

@@ -4,7 +4,7 @@ module Canton.Vault.Test.PublicRead where
 import DA.Assert ((===))
 import Daml.Script
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 import Canton.Vault.Reference.Math (mulDivDown)
 import Canton.Vault.Reference.V1
 import Canton.Vault.Test.Deposit

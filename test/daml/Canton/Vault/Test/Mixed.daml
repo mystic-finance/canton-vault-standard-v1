@@ -9,7 +9,7 @@ import DA.Optional (fromSome)
 import DA.Time (addRelTime, days, hours, seconds)
 import Daml.Script
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 import Canton.Vault.Reference.Math (mulDivDown, virtualOffset)
 import Canton.Vault.Reference.V1
 import Canton.Vault.Reference.Share

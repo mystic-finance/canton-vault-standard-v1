@@ -13,7 +13,7 @@ import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.HoldingV2
 import Splice.Api.Token.AllocationV2 (Allocation, AllocationSpecification, SettlementInfo)
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 
 -- | The fees, limit and accrual a property asks a new vault for.
 data VaultConfig = VaultConfig with

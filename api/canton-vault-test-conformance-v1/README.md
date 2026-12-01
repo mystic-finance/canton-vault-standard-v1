@@ -1,8 +1,8 @@
 # canton-vault-test-conformance-v1
 
 Daml Script properties that check a vault against the Canton vault standard
-(`canton-vault-v1`, `canton-vault-async-deposit-v1`,
-`canton-vault-async-redeem-v1`, `canton-vault-event-log-v1`). Write one adapter
+(`canton-api-vault-v1`, `canton-api-vault-async-deposit-v1`,
+`canton-api-vault-async-redeem-v1`, `canton-api-vault-event-log-v1`). Write one adapter
 for your vault, run one script, and every rule the suite can check through the
 interfaces is exercised against it.
 

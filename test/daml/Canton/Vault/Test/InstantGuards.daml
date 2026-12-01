@@ -4,7 +4,7 @@ module Canton.Vault.Test.InstantGuards where
 import DA.Assert ((===))
 import Daml.Script
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 import Canton.Vault.Reference.Share
 import Canton.Vault.Test.Accounts (depositTo)
 import Canton.Vault.Test.Deposit

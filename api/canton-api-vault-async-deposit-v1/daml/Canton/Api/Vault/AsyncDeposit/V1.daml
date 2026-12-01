@@ -1,11 +1,11 @@
 -- | Queued deposits: the depositor escrows the underlying, and is issued shares
 -- when the vault's executors fulfil the request.
-module Canton.Vault.AsyncDeposit.V1 where
+module Canton.Api.Vault.AsyncDeposit.V1 where
 
 import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.HoldingV2
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 
 -- | An interface for queuing deposits. A vault implements it alongside `Vault`
 -- when deposits are fulfilled later rather than at once; its `Vault_Deposit`,

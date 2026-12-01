@@ -114,9 +114,9 @@ the roll nor the ledger grows with activity.
 
 | | |
 | --- | --- |
-| `api/canton-vault-v1/` | `canton-vault-v1` — the `Vault` interface and its types, which every vault implements |
-| `api/canton-vault-async-deposit-v1/` | `canton-vault-async-deposit-v1` — `VaultAsyncDeposit`, for vaults that queue deposits |
-| `api/canton-vault-async-redeem-v1/` | `canton-vault-async-redeem-v1` — `VaultAsyncRedeem`, for vaults that queue redemptions |
+| `api/canton-api-vault-v1/` | `canton-api-vault-v1` — the `Vault` interface and its types, which every vault implements |
+| `api/canton-api-vault-async-deposit-v1/` | `canton-api-vault-async-deposit-v1` — `VaultAsyncDeposit`, for vaults that queue deposits |
+| `api/canton-api-vault-async-redeem-v1/` | `canton-api-vault-async-redeem-v1` — `VaultAsyncRedeem`, for vaults that queue redemptions |
 | `reference/` | `canton-vault-reference-v1` — the instant vault, and queued-deposit and queued-redemption vaults |
 | `test/` | `canton-vault-standard-test` — Daml Script tests and a mock underlying registry |
 | `dependencies/` | Vendored Splice DARs; see `dependencies/VERSIONS.md` |

@@ -7,7 +7,7 @@ import DA.TextMap qualified as TextMap
 import DA.Time (addRelTime, days, isLedgerTimeLT, minutes)
 import Daml.Script hiding (AnyContractId)
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 import Canton.Vault.Reference.Queue (getContractIds)
 import Canton.Vault.Reference.V1
 import Canton.Vault.Test.Deposit

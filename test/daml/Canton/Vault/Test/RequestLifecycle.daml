@@ -6,9 +6,9 @@ import DA.TextMap qualified as TextMap
 import DA.Time (addRelTime)
 import Daml.Script
 
-import Canton.Vault.AsyncDeposit.V1
-import Canton.Vault.AsyncRedeem.V1
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.AsyncDeposit.V1
+import Canton.Api.Vault.AsyncRedeem.V1
+import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Reference.Queue qualified as Q
 import Canton.Vault.Reference.QueuedDeposit qualified as Q
 import Canton.Vault.Reference.QueuedRedeem qualified as R

@@ -6,7 +6,7 @@ import DA.Foldable (forA_)
 import DA.Text qualified as T
 import Daml.Script
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 import Canton.Vault.Reference.Math (deductFeeBps, grossUpFeeBps, mulDivDown, mulDivUp)
 import Canton.Vault.Reference.Share
 import Canton.Vault.Reference.V1

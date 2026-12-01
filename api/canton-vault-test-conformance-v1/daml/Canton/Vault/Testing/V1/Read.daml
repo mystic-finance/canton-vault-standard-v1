@@ -12,10 +12,10 @@ import Daml.Script
 import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.HoldingV2
 
-import Canton.Vault.V1
-import Canton.Vault.AsyncDeposit.V1
-import Canton.Vault.AsyncRedeem.V1
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.V1
+import Canton.Api.Vault.AsyncDeposit.V1
+import Canton.Api.Vault.AsyncRedeem.V1
+import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Testing.V1.Harness
 
 -- | One read method and its arguments.

@@ -6,7 +6,7 @@
 -- Every vault implements `Vault`. Queued deposits and redemptions are in their
 -- own packages, as are the event log and delegated access, and the types they
 -- share are defined here.
-module Canton.Vault.V1 where
+module Canton.Api.Vault.V1 where
 
 import DA.Time (RelTime)
 

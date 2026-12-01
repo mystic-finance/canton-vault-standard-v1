@@ -8,9 +8,9 @@ import DA.TextMap qualified as TextMap
 import DA.Time (RelTime, addRelTime, days, minutes)
 import Daml.Script
 
-import Canton.Vault.V1
-import Canton.Vault.AsyncDeposit.V1
-import Canton.Vault.AsyncRedeem.V1
+import Canton.Api.Vault.V1
+import Canton.Api.Vault.AsyncDeposit.V1
+import Canton.Api.Vault.AsyncRedeem.V1
 import Canton.Vault.Delegation.V1
 import Canton.Vault.Reference.Share
 import Canton.Vault.Test.Deposit

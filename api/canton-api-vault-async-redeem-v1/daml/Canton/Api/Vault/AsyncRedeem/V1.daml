@@ -1,11 +1,11 @@
 -- | Queued redemptions: the holder escrows shares, and is paid the underlying
 -- when the vault's executors fulfil the request.
-module Canton.Vault.AsyncRedeem.V1 where
+module Canton.Api.Vault.AsyncRedeem.V1 where
 
 import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.HoldingV2
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 
 -- | An interface for queuing redemptions. A vault implements it alongside
 -- `Vault` when redemptions are fulfilled later rather than at once; its

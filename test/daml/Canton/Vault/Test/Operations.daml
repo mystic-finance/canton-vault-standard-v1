@@ -5,8 +5,8 @@ import DA.Assert ((===))
 import DA.Time (addRelTime, hours)
 import Daml.Script
 
-import Canton.Vault.V1
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.V1
+import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Reference.Log (VaultLog)
 import Canton.Vault.Reference.V1
 import Canton.Vault.Reference.Share

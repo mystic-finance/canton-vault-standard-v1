@@ -5,7 +5,7 @@ import DA.Assert ((===))
 import DA.TextMap qualified as TextMap
 import Daml.Script
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 import Canton.Vault.Reference.Share
 import Canton.Vault.Test.Deposit
 import Canton.Vault.Test.MockToken

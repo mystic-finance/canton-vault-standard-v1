@@ -1,11 +1,11 @@
 -- | Reporting what a vault did, as the token standard's `EventLog` reports
 -- transfers.
-module Canton.Vault.EventLog.V1 where
+module Canton.Api.Vault.EventLog.V1 where
 
 import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.HoldingV2
 
-import Canton.Vault.V1 (RequestId)
+import Canton.Api.Vault.V1 (RequestId)
 
 -- | A queued request, as the vault's events name it.
 data RequestRef = RequestRef with
