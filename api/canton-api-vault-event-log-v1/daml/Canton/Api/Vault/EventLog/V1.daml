@@ -37,22 +37,48 @@ data CloseReason
 -- was requested, less the fills naming it, less what closed unfilled. A
 -- request no fill has named counts nothing from its deadline; the rest of one
 -- filled in part counts until it is filled or closed.
+--
+-- A deposit or a withdrawal names the price it was made at, `S` and `A` as
+-- `Vault` defines them, and the fee it charged, so a reader can check the
+-- shares against the assets without the vault's views at the time. A vault
+-- MUST report the figures it priced at and a batch for every fill, and MUST NOT
+-- give two batches the same id.
 data VaultEvent
   = Deposited with
       assets : Decimal
-        -- ^ The units of the underlying paid in.
+        -- ^ The units of the underlying paid in, the fee included.
       shares : Decimal
         -- ^ The shares issued.
+      fee : Decimal
+        -- ^ The units of the underlying taken as the fee.
+      priceShares : Decimal
+        -- ^ The shares the deposit was priced at: the price's `totalShares`
+        -- plus the view's `virtualShares`.
+      priceAssets : Decimal
+        -- ^ The assets the deposit was priced at: the price's `totalAssets`
+        -- accrued to the deposit, plus the view's `virtualAssets`.
       fromRequest : Optional RequestRef
         -- ^ The request filled, when the deposit was queued.
+      batch : Optional Text
+        -- ^ The executors' id for the fills settled together, for a fill;
+        -- `None` for an instant deposit.
   | Withdrew with
       assets : Decimal
-        -- ^ The units of the underlying paid out.
+        -- ^ The units of the underlying paid out, after the fee.
       shares : Decimal
         -- ^ The shares burned.
+      fee : Decimal
+        -- ^ The units of the underlying taken as the fee.
+      priceShares : Decimal
+        -- ^ The shares the withdrawal was priced at, as for `Deposited`.
+      priceAssets : Decimal
+        -- ^ The assets the withdrawal was priced at, as for `Deposited`.
       fromRequest : Optional RequestRef
         -- ^ The request filled, when the redemption was queued. A request
         -- filled in part keeps the rest queued.
+      batch : Optional Text
+        -- ^ The executors' id for the fills settled together, for a fill;
+        -- `None` for an instant withdrawal.
   | DepositRequested with
       request : RequestRef
         -- ^ The request queued.

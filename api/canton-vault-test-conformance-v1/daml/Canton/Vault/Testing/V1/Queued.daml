@@ -5,6 +5,7 @@ import DA.Action (when)
 import DA.Assert ((===))
 import DA.Foldable (forA_)
 import DA.List (dedup, head)
+import DA.Optional (isSome)
 import DA.TextMap qualified as TextMap
 import DA.Time (addRelTime, microseconds, seconds)
 import Daml.Script
@@ -15,7 +16,7 @@ import Canton.Api.Vault.V1
 import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Testing.V1.Flow
 import Canton.Vault.Testing.V1.Harness
-import Canton.Vault.Testing.V1.Quote (ulp)
+import Canton.Vault.Testing.V1.Quote (down, ulp)
 import Canton.Vault.Testing.V1.Read
 
 -- | Runs the body for each queued direction of a new plain vault: `True` for deposits, `False` for redemptions.
@@ -184,6 +185,46 @@ minimumsAreHonoured h = eachQueuedDirection h $ \d q deposits -> do
   receivedBy d deposits alice >>= (=== before)
   pendingOf d q deposits r.requestId (basic alice) >>= (=== 40.0)
 
+-- | Each fill names a batch, which no fill in another transaction shares, and the price and fee it was made at, from
+-- which its shares follow: for a deposit, the assets less the fee at the price, and for a redemption, the shares at
+-- the price less the fee.
+fillsNameTheirPriceAndBatch : Harness -> Script ()
+fillsNameTheirPriceAndBatch h = eachQueuedDirection h $ \d q deposits -> do
+  alice <- allocateParty "alice"
+  bob <- allocateParty "bob"
+  provide d deposits alice 40.0
+  provide d deposits bob 10.0
+  a <- succeeded "a request" =<< requestIn d deposits alice alice "priced-a" 40.0 None
+  b <- succeeded "a request" =<< requestIn d deposits bob bob "priced-b" 10.0 None
+  _ <- fundRequest q a
+  _ <- fundRequest q b
+  trees <- q.fill
+  v <- viewOf d
+  let perTransaction = [[e | e <- eventsOf v (reportsIn [t]), isFill e] | t <- trees]
+      batches = [dedup [x | e <- es, Some x <- [batchOf e]] | es <- perTransaction]
+  assertMsg "both requests are filled" (length (concat perTransaction) >= 2)
+  forA_ (concat perTransaction) $ \case
+    Deposited {assets, shares, fee, priceShares, priceAssets, batch} -> do
+      assertMsg "a fill names its batch" (isSome batch)
+      shares === down (assets - fee) priceShares priceAssets
+    Withdrew {assets, shares, fee, priceShares, priceAssets, batch} -> do
+      assertMsg "a fill names its batch" (isSome batch)
+      assets === down shares priceAssets priceShares - fee
+    _ -> pure ()
+  assertMsg ("no batch spans two transactions: " <> show batches) (length (concat batches) == length (dedup (concat batches)))
+
+isFill : VaultEvent -> Bool
+isFill = \case
+  Deposited {fromRequest = Some _} -> True
+  Withdrew {fromRequest = Some _} -> True
+  _ -> False
+
+batchOf : VaultEvent -> Optional Text
+batchOf = \case
+  Deposited {batch} -> batch
+  Withdrew {batch} -> batch
+  _ -> None
+
 -- | A direction's requests take the id `0` all or none, and two sharing another id are filled together, at one rate.
 requestIdsKeepTheirPromise : Harness -> Script ()
 requestIdsKeepTheirPromise h = eachQueuedDirection h $ \d q deposits -> do
@@ -239,7 +280,8 @@ rebuilt now ref events
   where
     requested = [a | DepositRequested r a _ <- events, r == ref] <> [s | RedeemRequested r s _ <- events, r == ref]
     deadlines = [t | DepositRequested r _ t <- events, r == ref] <> [t | RedeemRequested r _ t <- events, r == ref]
-    fills = [a | Deposited a _ (Some r) <- events, r == ref] <> [s | Withdrew _ s (Some r) <- events, r == ref]
+    fills = [a | Deposited {assets = a, fromRequest = Some r} <- events, r == ref]
+         <> [s | Withdrew {shares = s, fromRequest = Some r} <- events, r == ref]
     closes = [a | RequestClosed r a _ <- events, r == ref]
 
 -- | Everything queued under the id, from the events alone.
@@ -251,8 +293,8 @@ refsOf = \case
   DepositRequested r _ _ -> [r]
   RedeemRequested r _ _ -> [r]
   RequestClosed r _ _ -> [r]
-  Deposited _ _ (Some r) -> [r]
-  Withdrew _ _ (Some r) -> [r]
+  Deposited {fromRequest = Some r} -> [r]
+  Withdrew {fromRequest = Some r} -> [r]
   _ -> []
 
 -- | R7: a wallet rebuilds what Alice has queued from the vault's events alone, and gets what the pending methods

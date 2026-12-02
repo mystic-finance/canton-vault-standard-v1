@@ -202,6 +202,8 @@ template ReferenceQueuedDepositVault
       with
         priceCid : ContractId VaultPrice
           -- ^ The current price.
+        batch : Text
+          -- ^ The executors' id for this batch, which no other batch of the vault's has.
         requestCids : [ContractId QueuedDepositRequest]
           -- ^ The requests to fulfil, each binding its escrow to its receiver's authorization. Each
           -- settles as its own batch on each registry.
@@ -237,29 +239,35 @@ template ReferenceQueuedDepositVault
           priced <- pricedEpoch r.requestedBefore (priceOpening current :: map openingOf prices)
           (struckShares, struckAssets) <- struckFor (priced - 1) current.epoch (current.totalShares, current.totalAssets) prices
           let net = deductFeeBps depositFeeBps r.assets
-              shares = min (assetsToShares struckShares struckAssets net) (assetsToShares current.totalShares current.totalAssets net)
+              atStruck = assetsToShares struckShares struckAssets net
+              atCurrent = assetsToShares current.totalShares current.totalAssets net
+              (shares, (pricedShares, pricedAssets)) = if atStruck <= atCurrent
+                then (atStruck, (struckShares, struckAssets))
+                else (atCurrent, (current.totalShares, current.totalAssets))
           case r.minSharesOut of
             Some limit | shares < limit -> fail (vaultSlippageExceeded <> ": request " <> r.label)
             _ -> pure ()
-          pure (r, funded.allocation.authorizer, receiving.allocation.authorizer, shares)
-        let underlyingLeg (r, from, _, _) = V2.TransferLeg with
+          pure (r, funded.allocation.authorizer, receiving.allocation.authorizer, shares, Deposited with
+            assets = r.assets; shares; fee = r.assets - net; fromRequest = Some (requestRef r); batch = Some batch
+            priceShares = pricedShares + virtualOffset; priceAssets = pricedAssets + virtualOffset)
+        let underlyingLeg (r, from, _, _, _) = V2.TransferLeg with
               transferLegId = requestLegId r.requester r.label "underlying"
               sender = from
               receiver = custodian
               amount = r.assets
               instrumentId = underlyingInstrument.id
               meta = emptyMetadata
-            shareLeg (r, _, to, s) = V2.TransferLeg with
+            shareLeg (r, _, to, s, _) = V2.TransferLeg with
               transferLegId = requestLegId r.requester r.label "shares"
               sender = mintAccount
               receiver = to
               amount = s
               instrumentId = shareInstrument.id
               meta = emptyMetadata
-        forA_ priced $ \(_, _, _, s) -> require "each request mints a positive number of shares" (s > 0.0)
+        forA_ priced $ \(_, _, _, s, _) -> require "each request mints a positive number of shares" (s > 0.0)
 
         -- Each request settles under its own settlement: the custodian receives, the mint account sends.
-        forA_ priced $ \p@(r, _, _, _) -> do
+        forA_ priced $ \p@(r, _, _, _, _) -> do
           let settlement = settlementOf this r.anchor
           custodianSide <- allocateSides underlyingFactories underlyingExtraArgs settlement current.validFrom underlyingInstrument.admin
             custodian (custodianOwner custodian) [] [receiverSide (underlyingLeg p)]
@@ -279,9 +287,8 @@ template ReferenceQueuedDepositVault
             extraArgs = shareExtraArgs
           archive r.anchor
 
-        recordFlow current (sum (map (.assets) requests)) (sum [s | (_, _, _, s) <- priced])
-        report vaultRegistrar vaultId
-          [ reportOf r executors (Deposited with assets = r.assets; shares = s; fromRequest = Some (requestRef r)) | (r, _, _, s) <- priced ]
+        recordFlow current (sum (map (.assets) requests)) (sum [s | (_, _, _, s, _) <- priced])
+        report vaultRegistrar vaultId [reportOf r executors event | (r, _, _, _, event) <- priced]
 
     nonconsuming choice ReferenceQueuedDepositVault_Cancel : ()
       -- ^ The requester cancels their request before its `requestedBefore`, before its price can be struck.

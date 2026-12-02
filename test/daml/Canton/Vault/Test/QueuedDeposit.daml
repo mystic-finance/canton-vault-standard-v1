@@ -230,13 +230,21 @@ requestFor env party receiver label assets minSharesOut = do
 queueRequest : Env -> Party -> Text -> Decimal -> Script (RequestId, Req)
 queueRequest env party label assets = requestFor env party party label assets None
 
-fulfilCmd : Env -> [Req] -> [ContractId Q.PeriodPrice] -> Commands ()
-fulfilCmd env requests prices = exerciseCmd env.vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
+fulfilCmd : Env -> [Req] -> [ContractId Q.PeriodPrice] -> Text -> Commands ()
+fulfilCmd env requests prices batch = exerciseCmd env.vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
   priceCid = toInterfaceContractId env.priceCid
+  batch
   requestCids = map (.requestCid) requests
   priceCids = prices
   underlyingExtraArgs = tokenArgs env.usd
   shareExtraArgs = tokenArgs env.shares
+
+-- | A batch id for the requests, settled now.
+batchFor : Env -> [Req] -> Script Text
+batchFor env requests = do
+  t <- getTime
+  names <- forA requests $ \r -> optional "?" (\q -> partyToText q.requester <> "/" <> q.label) <$> queryContractId env.registrar r.requestCid
+  pure (batchId t names)
 
 pricesOf : Env -> Script [ContractId Q.PeriodPrice]
 pricesOf env = do
@@ -272,7 +280,8 @@ fulfilAtTree : Env -> Party -> [Req] -> [ContractId Q.PeriodPrice] -> Script (Ei
 fulfilAtTree env party requests prices = do
   now <- current env
   locked <- lockedTokens env.usd (map (.underlyingAllocation) requests)
-  trySubmitTree (actAs party <> discloseMany ([env.usd.disclosure, env.shares.disclosure] <> locked)) (fulfilCmd now requests prices)
+  batch <- batchFor env requests
+  trySubmitTree (actAs party <> discloseMany ([env.usd.disclosure, env.shares.disclosure] <> locked)) (fulfilCmd now requests prices batch)
 
 fulfilNow : Env -> Party -> [Req] -> Script (Either SubmitError ())
 fulfilNow env party requests = fmap (const ()) <$> fulfilNowTree env party requests
@@ -285,7 +294,7 @@ fulfilAs env party requests = do
 
 -- | What a transaction reported about queued requests.
 reported : TransactionTree -> [VaultEvent]
-reported tree = map (.event) (vaultReports tree)
+reported tree = map (unbatched . (.event)) (vaultReports tree)
 
 tokens : Env -> V2.InstrumentId -> Party -> Script Decimal
 tokens env instrument party = do
@@ -457,7 +466,7 @@ fulfilmentByAnotherPartyIsRefused = script do
   vd <- vaultDisclosure env
   locked <- lockedTokens env.usd [req.underlyingAllocation]
   failsWith "requires authorizers" =<<
-    trySubmit (actAs env.alice <> discloseMany ([vd, env.usd.disclosure, env.shares.disclosure] <> locked)) (fulfilCmd env [req] [])
+    trySubmit (actAs env.alice <> discloseMany ([vd, env.usd.disclosure, env.shares.disclosure] <> locked)) (fulfilCmd env [req] [] "b1")
   tokens env (sharesId env) env.alice >>= (=== 0.0)
 
 -- | A share batch that fails after the underlying batch settled takes the underlying back with it.
@@ -709,7 +718,9 @@ requestIsRecordedAndItsFulfilmentReported = script do
   ready <- readyToFill env [req]
   Right tree <- fulfilNowTree ready env.venue [req]
   query @Q.QueuedDepositRequest env.alice >>= (=== []) . map snd
-  reported tree === [Deposited with assets = 100.0; shares = 100.0; fromRequest = Some (RequestRef 0 "r1")]
+  reported tree === [Deposited with
+    assets = 100.0; shares = 100.0; fee = 0.0; priceShares = 0.0000000001; priceAssets = 0.0000000001
+    fromRequest = Some (RequestRef 0 "r1"); batch = None]
   map (.observers) (vaultReports tree) === [[env.alice, env.venue]]
   query @VaultLog env.registrar >>= (=== []) . map snd
 
@@ -878,7 +889,7 @@ providerAccountEscrowIsFulfilled = script do
   locked <- lockedTokens env.usd [req.underlyingAllocation]
   Right () <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked)) do
     exerciseCmd next.vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
-      priceCid = toInterfaceContractId next.priceCid; requestCids = [req.requestCid]; priceCids = []
+      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []
       underlyingExtraArgs = args; shareExtraArgs = tokenArgs env.shares
   tokens env (sharesId env) env.alice >>= (=== 100.0)
   tokens env (usdId env) env.custodian >>= (=== 100.0)
@@ -906,7 +917,7 @@ providerAccountReceiverIsIssuedShares = script do
   locked <- lockedTokens env.usd [req.underlyingAllocation]
   Right () <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked)) do
     exerciseCmd next.vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
-      priceCid = toInterfaceContractId next.priceCid; requestCids = [req.requestCid]; priceCids = []
+      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []
       underlyingExtraArgs = tokenArgs env.usd; shareExtraArgs = args
   held <- query @Token env.alice
   sum [h.holding.amount | (_, h) <- held, h.holding.account == account, h.holding.instrumentId == sharesId env] === 100.0
@@ -1317,14 +1328,33 @@ aLateFillAfterARiseGetsTheCurrentPrice = script do
   Right () <- fulfilNow late env.venue [r1]
   tokens env (sharesId env) env.alice >>= (=== 125.0)
 
--- | Filled a period late after the price fell, a deposit gets the struck price, not the cheaper current one.
+-- | A fill names the fee it took, and the shares follow from the assets less the fee at the price it names.
+aFillNamesTheFeeItTook : Script ()
+aFillNamesTheFeeItTook = script do
+  env <- setup
+  Some vault <- queryContractId env.registrar env.vaultCid
+  vaultCid <- submit (actAs [env.registrar, env.custodian]) $
+    archiveCmd env.vaultCid *> createCmd vault with depositFeeBps = 100
+  let charged = env with vaultCid
+  (_, req) <- queueRequest charged env.alice "r1" 100.0
+  ready <- readyToFill charged [req]
+  Right tree <- fulfilNowTree ready env.venue [req]
+  reported tree === [Deposited with
+    assets = 100.0; shares = 99.0; fee = 1.0; priceShares = 0.0000000001; priceAssets = 0.0000000001
+    fromRequest = Some (RequestRef 0 "r1"); batch = None]
+
+-- | Filled a period late after the price fell, a deposit gets the struck price, not the cheaper current one, and its
+-- event names the struck price.
 aLateFillAfterAFallGetsTheStruckPrice : Script ()
 aLateFillAfterAFallGetsTheStruckPrice = script do
   (env, r1) <- withAPendingDeposit
   moveUsdPool env (-50.5)
   late <- nextPeriod env
-  Right () <- fulfilNow late env.venue [r1]
+  Right tree <- fulfilNowTree late env.venue [r1]
   tokens env (sharesId env) env.alice >>= (=== 150.0)
+  reported tree === [Deposited with
+    assets = 50.0; shares = 50.0; fee = 0.0; priceShares = 100.0000000001; priceAssets = 100.0000000001
+    fromRequest = Some (RequestRef 0 "r1"); batch = None]
 
 -- | A late fill needs the price struck for it, signed by the vault's registrar for this vault.
 aLateFillNeedsItsOwnStruckPrice : Script ()

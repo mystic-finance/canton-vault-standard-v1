@@ -29,7 +29,7 @@ APIs and `daml-script`. It knows nothing about any particular implementation.
 | `actionsFailWhenThePeriodEnds` | Every action fails at the price's `validUntil`. |
 | `publicReadsServeTheView` | `Vault_PublicFetch` and `VaultPrice_PublicFetch` return the views; `Vault_PublicConvertToAssets` agrees with `convertToAssets`. |
 | `pricesDoNotOverlap` | Opening the next period publishes a new price, which starts no later than it was published, and the last one is archived or ends before it starts. |
-| `instantActionsAreReported` | Each instant action is reported once, with what moved, to both accounts' parties and the actors. |
+| `instantActionsAreReported` | Each instant action is reported once, with what moved, the price it was made at and the fee it took, to both accounts' parties and the actors. |
 | `queuedDirectionsHaveNoInstantPath` | A queued direction's previews fail, its maxes are zero and its instant actions fail. |
 | `requestsPublishTheirTerms` | A request publishes allocation requests under the vault's executors, committed until its `requestedBefore` plus the window; the async view says when requests are priced, when their fee is fixed and how they share a shortfall. |
 | `requestTimesAreChecked` | A request is refused if its `requestedAt` is after the ledger time, if it is made at or after its `requestedBefore`, or if its deadline is past the window or not after its `requestedBefore`; an earlier deadline it chooses is the one its allocations carry. |
@@ -37,6 +37,7 @@ APIs and `daml-script`. It knows nothing about any particular implementation.
 | `requestsAreEndedByTheirParties` | The requester and the receiver can decline and the executors can withdraw, each reported with its close reason. |
 | `requestsAreFilled` | A funded request is pending until filled, and the receiver is paid. |
 | `minimumsAreHonoured` | A request whose minimum no fill can meet stays queued and pays nothing. |
+| `fillsNameTheirPriceAndBatch` | Each fill names a batch no fill in another transaction shares, and the price and fee its shares follow from. |
 | `requestIdsKeepTheirPromise` | A direction's requests take the id `0` all or none, and two sharing another id are filled together, at one rate. |
 | `shortfallsFollowTheFillOrder` | A vault declaring `oldest-first` or `pro-rata`, run short by half of two equal requests of different ids, fills the older whole and the newer not at all, or each by half. |
 | `pendingRebuildsFromEvents` | What a request has queued, rebuilt from the events alone, equals the pending methods at every step. |

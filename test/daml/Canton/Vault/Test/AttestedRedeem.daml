@@ -81,15 +81,22 @@ fillTree env requests = do
   heldDs <- forA held $ \cid -> fromSome <$> queryDisclosure env.registrar cid
   vd <- queryDisclosure env.registrar now.vaultCid
   prices <- pricesOf env
+  batch <- batchFor env requests
   trySubmitTree (actAs env.venue <> discloseMany (optionalToList vd <> [env.usd.disclosure, env.shares.disclosure] <> locked <> poolDs <> heldDs)) do
     exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_Fulfil with
       priceCid = toInterfaceContractId now.priceCid
+      batch
       requestCids = map (.requestCid) requests
       priceCids = prices
       poolHoldingCids = map toInterfaceContractId pool
       heldHoldingCids = map toInterfaceContractId held
       underlyingExtraArgs = tokenArgs env.usd
       shareExtraArgs = tokenArgs env.shares
+
+-- | Alice's request r1 filled for the underlying and shares given, priced at the totals given, with no fee.
+filled : Decimal -> Decimal -> Decimal -> Decimal -> VaultEvent
+filled assets shares priceShares priceAssets = Withdrew with
+  assets; shares; fee = 0.0; priceShares; priceAssets; fromRequest = Some (RequestRef 0 "r1"); batch = None
 
 -- | The request as it stands, found by its label since a part fill replaces it.
 requestNow : Env -> Text -> Script Req
@@ -124,7 +131,7 @@ partFillHoldsTheRestAndFillsItLater = script do
   (_, req) <- queueRequest env env.alice "r1" 100.0
   Right env <- rollAt env oracle 1.0 [(1, 0.4)]
   Right tree <- fillTree env [req]
-  reported tree === [Withdrew with assets = 40.0; shares = 40.0; fromRequest = Some (RequestRef 0 "r1")]
+  reported tree === [filled 40.0 40.0 100.0000000001 100.0000000001]
   unlocked env (usdId env) env.alice >>= (=== 40.0)
   map snd <$> heldShares env >>= (=== [60.0])
   rest <- requestNow env "r1"
@@ -135,7 +142,7 @@ partFillHoldsTheRestAndFillsItLater = script do
   Some price <- queryContractId env.registrar env.priceCid
   price.totalShares === 60.0
   Right tree <- fillTree env [rest]
-  reported tree === [Withdrew with assets = 60.0; shares = 60.0; fromRequest = Some (RequestRef 0 "r1")]
+  reported tree === [filled 60.0 60.0 60.0000000001 60.0000000001]
   unlocked env (usdId env) env.alice >>= (=== 100.0)
   heldShares env >>= (=== []) . map snd
   query @R.QueuedRedeemRequest env.alice >>= (=== []) . map snd
@@ -152,12 +159,12 @@ dustPartIsNotFilled = script do
 -- after a rise as after a fall.
 theRestTakesThePriceOfThePeriodThatFillsIt : Script ()
 theRestTakesThePriceOfThePeriodThatFillsIt = script do
-  forA_ [(1.1, 65.9999999999), (0.9, 53.9999999999)] $ \(price, paid) -> do
+  forA_ [(1.1, 65.9999999999, 66.0000000001), (0.9, 53.9999999999, 54.0)] $ \(price, paid, valued) -> do
     (env, oracle, rest) <- partlyFilled
     _ <- holdingOf env.custodian env.usd.admin (usdId env) 10.0
     Right env <- rollAt env oracle price [(1, 1.0)]
     Right tree <- fillTree env [rest]
-    reported tree === [Withdrew with assets = paid; shares = 60.0; fromRequest = Some (RequestRef 0 "r1")]
+    reported tree === [filled paid 60.0 60.0000000001 valued]
 
 -- | A period with nothing allotted is the vault's wait, so a first fill is priced from the first period that allotted
 -- the request's period; a fill the executors put off after that still takes the worse price.
@@ -169,7 +176,7 @@ aFirstFillIsPricedFromTheFirstAllottingPeriod = script do
   Right env <- rollAt env oracle 1.0 []
   Right env <- rollAt env oracle 1.1 [(1, 1.0)]
   Right tree <- fillTree env [req]
-  reported tree === [Withdrew with assets = 109.9999999999; shares = 100.0; fromRequest = Some (RequestRef 0 "r1")]
+  reported tree === [filled 109.9999999999 100.0 100.0000000001 110.0000000001]
 
   (env, oracle) <- setupOracle
   _ <- holdingOf env.custodian env.usd.admin (usdId env) 10.0
@@ -177,7 +184,7 @@ aFirstFillIsPricedFromTheFirstAllottingPeriod = script do
   Right env <- rollAt env oracle 1.0 [(1, 1.0)]
   Right env <- rollAt env oracle 1.1 [(1, 1.0)]
   Right tree <- fillTree env [req]
-  reported tree === [Withdrew with assets = 100.0; shares = 100.0; fromRequest = Some (RequestRef 0 "r1")]
+  reported tree === [filled 100.0 100.0 100.0000000001 100.0000000001]
 
 -- | A vault priced from its pool can always pay, so it takes no allotments.
 poolPricedVaultTakesNoAllotments : Script ()

@@ -407,7 +407,9 @@ providerCanDepositForOwner = script do
       extraArgs = args
 
   [(r.event, r.owner, r.actors) | r <- vaultReports tree]
-    === [((Deposited with assets = 100.0; shares = 100.0; fromRequest = None), account, [f.alice, provider])]
+    === [((Deposited with
+          assets = 100.0; shares = 100.0; fee = 0.0; priceShares = 0.0000000001; priceAssets = 0.0000000001
+          fromRequest = None; batch = None), account, [f.alice, provider])]
 
 -- | The actors must include the funding account's parties; only the vault's check refuses this.
 actorsMustMatchTheFundingAccount : Script ()

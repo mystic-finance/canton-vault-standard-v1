@@ -208,6 +208,8 @@ template ReferenceQueuedRedeemVault
       with
         priceCid : ContractId VaultPrice
           -- ^ The current price.
+        batch : Text
+          -- ^ The executors' id for this batch, which no other batch of the vault's has.
         requestCids : [ContractId QueuedRedeemRequest]
           -- ^ The requests to fill; each settles as its own batch on each registry.
         priceCids : [ContractId PeriodPrice]
@@ -250,16 +252,20 @@ template ReferenceQueuedRedeemVault
           let filled = if fraction == 1.0 then r.shares else mulDivDown r.shares fraction 1.0
           require "each request fills a positive number of shares" (filled > 0.0)
           let now = sharesToAssets current.totalShares current.totalAssets filled
+              currentTotals = (current.totalShares, current.totalAssets)
           -- The rest of a request filled in part waits on the vault, so it takes the price of the period that fills it.
-          paid <- if isSome r.filledIn then pure now else do
+          (paid, (pricedShares, pricedAssets)) <- if isSome r.filledIn then pure (now, currentTotals) else do
             (struckShares, struckAssets) <- firstFillableFor (pricing == PoolPricing) requestEpoch current.epoch
-              ((current.totalShares, current.totalAssets), current.allotments) prices
-            pure (min (sharesToAssets struckShares struckAssets filled) now)
+              (currentTotals, current.allotments) prices
+            let atStruck = sharesToAssets struckShares struckAssets filled
+            pure (if atStruck <= now then (atStruck, (struckShares, struckAssets)) else (now, currentTotals))
           let assets = deductFeeBps redeemFeeBps paid
           case r.minAssetsOut of
             Some limit | assets < mulDivUp limit filled r.shares -> fail (vaultSlippageExceeded <> ": request " <> r.label)
             _ -> pure ()
-          pure Fill with request = r; sender; receiving; filled; assets
+          pure Fill with
+            request = r; sender; receiving; filled; assets; fee = paid - assets
+            priceShares = pricedShares + virtualOffset; priceAssets = pricedAssets + virtualOffset
         let escrowLeg f = V2.TransferLeg with
               transferLegId = requestLegId f.request.owner f.request.label "shares"
               sender = f.sender
@@ -340,7 +346,9 @@ template ReferenceQueuedRedeemVault
           (poolHoldingCids, heldHoldingCids) fills
         recordFlow current (negate payout) (negate burned)
         report vaultRegistrar vaultId
-          [ reportOf f.request executors (Withdrew with assets = f.assets; shares = f.filled; fromRequest = Some (requestRef f.request))
+          [ reportOf f.request executors (Withdrew with
+              assets = f.assets; shares = f.filled; fee = f.fee; fromRequest = Some (requestRef f.request); batch = Some batch
+              priceShares = f.priceShares; priceAssets = f.priceAssets)
           | f <- fills ]
 
     nonconsuming choice ReferenceQueuedRedeemVault_Cancel : ()
@@ -596,6 +604,10 @@ data Fill = Fill with
     filled : Decimal
     assets : Decimal
       -- ^ The underlying paid for them.
+    fee : Decimal
+    priceShares : Decimal
+    priceAssets : Decimal
+      -- ^ The totals the fill was priced at, with the virtual offset.
 
 -- | The share of a period's requests the current period fills; a vault priced from its pool fills them whole.
 fillFraction : ReferenceQueuedRedeemVault -> ReferencePrice -> Int -> Update Decimal

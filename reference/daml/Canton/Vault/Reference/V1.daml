@@ -333,7 +333,7 @@ template ReferenceVault
         holdingCid <- mintShares shareInstrument arg.receiver shares
         recordFlow p arg.assets shares
         recordEvent this arg.sender arg.actors arg.receiver
-          Deposited with assets = arg.assets; shares; fromRequest = None
+          (instantDeposit arg.assets shares (arg.assets - net) p assets')
         pure VaultActionResult with
           vaultCid = None
           assets = arg.assets
@@ -351,14 +351,15 @@ template ReferenceVault
         require "mint is positive" (arg.shares > 0.0)
         requireMintable this
         assets' <- currentAssets p
-        let assets = grossUpFeeBps depositFeeBps (sharesToAssetsUp p.totalShares assets' arg.shares)
+        let cost = sharesToAssetsUp p.totalShares assets' arg.shares
+            assets = grossUpFeeBps depositFeeBps cost
         require "mint within cap" (assets <= fromOptional uncapped depositCap)
         checkMaxAssetsIn arg.maxAssetsIn assets
         pullUnderlying this p arg.extraArgs arg.sender assets
         holdingCid <- mintShares shareInstrument arg.receiver arg.shares
         recordFlow p assets arg.shares
         recordEvent this arg.sender arg.actors arg.receiver
-          Deposited with assets; shares = arg.shares; fromRequest = None
+          (instantDeposit assets arg.shares (assets - cost) p assets')
         pure VaultActionResult with
           vaultCid = None
           assets
@@ -375,13 +376,14 @@ template ReferenceVault
         require "withdrawal is positive" (arg.assets > 0.0)
         requireWithdrawable this
         assets' <- currentAssets p
-        let shares = assetsToSharesUp p.totalShares assets' (grossUpFeeBps redeemFeeBps arg.assets)
+        let gross = grossUpFeeBps redeemFeeBps arg.assets
+            shares = assetsToSharesUp p.totalShares assets' gross
         checkMaxSharesIn arg.maxSharesIn shares
         burnFrom this arg.extraArgs arg.owner shares
         holdingCids <- pushUnderlying this p arg.extraArgs arg.actors arg.receiver arg.assets
         recordFlow p (negate arg.assets) (negate shares)
         recordEvent this arg.owner arg.actors arg.receiver
-          Withdrew with assets = arg.assets; shares; fromRequest = None
+          (instantWithdrawal arg.assets shares (gross - arg.assets) p assets')
         pure VaultActionResult with
           vaultCid = None
           assets = arg.assets
@@ -397,7 +399,8 @@ template ReferenceVault
         requirePeriodOpen p
         require "redemption is positive" (arg.shares > 0.0)
         assets' <- currentAssets p
-        let assets = deductFeeBps redeemFeeBps (sharesToAssets p.totalShares assets' arg.shares)
+        let gross = sharesToAssets p.totalShares assets' arg.shares
+            assets = deductFeeBps redeemFeeBps gross
         require "redemption returns a positive amount" (assets > 0.0)
         checkMinAssetsOut arg.minAssetsOut assets
         require "rounding favours the vault" (assetsToShares p.totalShares assets' assets <= arg.shares)
@@ -405,7 +408,7 @@ template ReferenceVault
         holdingCids <- pushUnderlying this p arg.extraArgs arg.actors arg.receiver assets
         recordFlow p (negate assets) (negate arg.shares)
         recordEvent this arg.owner arg.actors arg.receiver
-          Withdrew with assets; shares = arg.shares; fromRequest = None
+          (instantWithdrawal assets arg.shares (gross - assets) p assets')
         pure VaultActionResult with
           vaultCid = None
           assets
@@ -466,6 +469,17 @@ template ReferenceVault
         caller : Party
       controller caller
       do pure this
+
+-- | An instant deposit's event, naming the totals it was priced at and the fee it took.
+instantDeposit : Decimal -> Decimal -> Decimal -> ReferencePrice -> Decimal -> VaultEvent
+instantDeposit assets shares fee p assets' = Deposited with
+  assets; shares; fee; fromRequest = None; batch = None
+  priceShares = p.totalShares + virtualOffset; priceAssets = assets' + virtualOffset
+
+instantWithdrawal : Decimal -> Decimal -> Decimal -> ReferencePrice -> Decimal -> VaultEvent
+instantWithdrawal assets shares fee p assets' = Withdrew with
+  assets; shares; fee; fromRequest = None; batch = None
+  priceShares = p.totalShares + virtualOffset; priceAssets = assets' + virtualOffset
 
 recordEvent : ReferenceVault -> V2.Account -> [Party] -> V2.Account -> VaultEvent -> Update ()
 recordEvent vault owner actors receiver event = report vault.vaultRegistrar vault.vaultId [Report with owner; receiver; actors; event; meta = emptyMetadata]

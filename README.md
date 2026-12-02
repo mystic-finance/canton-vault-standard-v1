@@ -82,7 +82,9 @@ registry, all inside one fulfilment transaction.
 
 Fulfilments and rejections are reported to the requester and receiver through a
 log created and archived in the same transaction, as the token standard's event
-log does, so they leave nothing on the ledger. Requests expire with their escrow.
+log does, so they leave nothing on the ledger. Each deposit and withdrawal, instant
+or filled, names the totals it was priced at and the fee it took, and each fill
+the executors' id for its batch. Requests expire with their escrow.
 The registrar folds period flows together as they accumulate
 (`PeriodFlow_Merge`) and drops expired requests and old struck prices, so neither
 the roll nor the ledger grows with activity.

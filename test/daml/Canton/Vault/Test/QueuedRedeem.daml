@@ -275,6 +275,13 @@ requestFor env party receiver label shares minAssetsOut = do
 queueRequest : Env -> Party -> Text -> Decimal -> Script (RequestId, Req)
 queueRequest env party label shares = requestFor env party party label shares None
 
+-- | A batch id for the requests, settled now.
+batchFor : Env -> [Req] -> Script Text
+batchFor env requests = do
+  t <- getTime
+  names <- forA requests $ \r -> optional "?" (\q -> partyToText q.owner <> "/" <> q.label) <$> queryContractId env.registrar r.requestCid
+  pure (batchId t names)
+
 pricesOf : Env -> Script [ContractId R.PeriodPrice]
 pricesOf env = do
   prices <- query @R.PeriodPrice env.registrar
@@ -316,9 +323,11 @@ fulfilPricedTree env party pool requests prices = do
   locked <- lockedTokens env.shares (map (.shareAllocation) requests)
   poolDs <- forA pool $ \cid -> fromSome <$> queryDisclosure env.custodian cid
   vd <- queryDisclosure env.registrar now.vaultCid
+  batch <- batchFor env requests
   trySubmitTree (actAs party <> discloseMany (optionalToList vd <> [env.usd.disclosure, env.shares.disclosure] <> locked <> poolDs)) do
     exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_Fulfil with
       priceCid = toInterfaceContractId now.priceCid
+      batch
       requestCids = map (.requestCid) requests
       priceCids = prices
       poolHoldingCids = map toInterfaceContractId pool
@@ -347,7 +356,7 @@ fulfilAs env party requests = do
 
 -- | What a transaction reported about queued requests.
 reported : TransactionTree -> [VaultEvent]
-reported tree = map (.event) (vaultReports tree)
+reported tree = map (unbatched . (.event)) (vaultReports tree)
 
 -- | Reads what is still queued, as a party able to see the escrow.
 template PendingRedeemProbe
@@ -522,7 +531,9 @@ requestIsRecordedAndItsFulfilmentReported = script do
   ready <- readyToFill env [req]
   Right tree <- fulfilNowTree ready env.venue [req]
   query @R.QueuedRedeemRequest env.alice >>= (=== []) . map snd
-  reported tree === [Withdrew with assets = 40.0; shares = 40.0; fromRequest = Some (RequestRef 0 "r1")]
+  reported tree === [Withdrew with
+    assets = 40.0; shares = 40.0; fee = 0.0; priceShares = 100.0000000001; priceAssets = 100.0000000001
+    fromRequest = Some (RequestRef 0 "r1"); batch = None]
   map (.observers) (vaultReports tree) === [[env.alice, env.venue]]
   query @VaultLog env.registrar >>= (=== []) . map snd
 
@@ -909,7 +920,7 @@ providerAccountReceiverIsPaid = script do
   poolDs <- forA pool $ \cid -> fromSome <$> queryDisclosure env.custodian cid
   Right () <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked <> poolDs)) do
     exerciseCmd next.vaultCid R.ReferenceQueuedRedeemVault_Fulfil with
-      priceCid = toInterfaceContractId next.priceCid; requestCids = [req.requestCid]; priceCids = []
+      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []
       poolHoldingCids = map toInterfaceContractId pool
       heldHoldingCids = []
       underlyingExtraArgs = args; shareExtraArgs = tokenArgs env.shares
@@ -943,7 +954,7 @@ providerAccountSharesAreRedeemed = script do
   poolDs <- forA pool $ \cid -> fromSome <$> queryDisclosure env.custodian cid
   Right () <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked <> poolDs)) do
     exerciseCmd next.vaultCid R.ReferenceQueuedRedeemVault_Fulfil with
-      priceCid = toInterfaceContractId next.priceCid; requestCids = [req.requestCid]; priceCids = []
+      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []
       poolHoldingCids = map toInterfaceContractId pool
       heldHoldingCids = []
       underlyingExtraArgs = tokenArgs env.usd; shareExtraArgs = args

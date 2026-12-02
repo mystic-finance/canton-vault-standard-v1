@@ -38,6 +38,7 @@ properties =
   , ("requestsAreEndedByTheirParties", requestsAreEndedByTheirParties)
   , ("requestsAreFilled", requestsAreFilled)
   , ("minimumsAreHonoured", minimumsAreHonoured)
+  , ("fillsNameTheirPriceAndBatch", fillsNameTheirPriceAndBatch)
   , ("requestIdsKeepTheirPromise", requestIdsKeepTheirPromise)
   , ("shortfallsFollowTheFillOrder", shortfallsFollowTheFillOrder)
   , ("pendingRebuildsFromEvents", pendingRebuildsFromEvents)

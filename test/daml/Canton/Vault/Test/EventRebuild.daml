@@ -27,7 +27,8 @@ rebuilt now ref events
   where
     requested = [a | DepositRequested r a _ <- events, r == ref] <> [s | RedeemRequested r s _ <- events, r == ref]
     deadlines = [d | DepositRequested r _ d <- events, r == ref] <> [d | RedeemRequested r _ d <- events, r == ref]
-    fills = [a | Deposited a _ (Some r) <- events, r == ref] <> [s | Withdrew _ s (Some r) <- events, r == ref]
+    fills = [a | Deposited {assets = a, fromRequest = Some r} <- events, r == ref]
+         <> [s | Withdrew {shares = s, fromRequest = Some r} <- events, r == ref]
     closes = [a | RequestClosed r a _ <- events, r == ref]
 
 -- | Everything queued under the id, from the events alone.
@@ -38,8 +39,8 @@ rebuiltUnder now rid events = sum [rebuilt now r events | r <- dedup (concatMap 
       DepositRequested r _ _ -> [r]
       RedeemRequested r _ _ -> [r]
       RequestClosed r _ _ -> [r]
-      Deposited _ _ (Some r) -> [r]
-      Withdrew _ _ (Some r) -> [r]
+      Deposited {fromRequest = Some r} -> [r]
+      Withdrew {fromRequest = Some r} -> [r]
       _ -> []
 
 -- | A deposit request funded and bound, with what binding it reported.

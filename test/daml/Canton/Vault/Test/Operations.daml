@@ -144,6 +144,7 @@ actionsReportEventsToTheirParties = script do
   ds <- disclosuresFor f rolled
   let vaultCid = f.vaultCid
       priceCid = toInterfaceContractId rolled
+      atPrice = 100.0000000001
       reported tree = [(r.event, r.owner, r.receiver, r.observers) | r <- vaultReports tree]
 
   funds <- fund f f.alice 100.0
@@ -156,7 +157,7 @@ actionsReportEventsToTheirParties = script do
       maxAssetsIn = None
       actors = [f.alice]
       extraArgs = depositArgs f [funds]
-  reported minted === [((Deposited with assets = 10.0; shares = 10.0; fromRequest = None), basicAccount f.alice, basicAccount f.alice, [f.alice])]
+  reported minted === [((Deposited with assets = 10.0; shares = 10.0; fee = 0.0; priceShares = atPrice; priceAssets = atPrice; fromRequest = None; batch = None), basicAccount f.alice, basicAccount f.alice, [f.alice])]
 
   pool <- query @MockHolding f.custodian
   poolDs <- poolDisclosures f
@@ -170,7 +171,7 @@ actionsReportEventsToTheirParties = script do
       maxSharesIn = None
       actors = [f.alice]
       extraArgs = redeemArgs f (map (toInterfaceContractId . fst) pool) aliceShares
-  reported withdrew === [((Withdrew with assets = 5.0; shares = 5.0; fromRequest = None), basicAccount f.alice, basicAccount f.alice, [f.alice])]
+  reported withdrew === [((Withdrew with assets = 5.0; shares = 5.0; fee = 0.0; priceShares = atPrice; priceAssets = atPrice; fromRequest = None; batch = None), basicAccount f.alice, basicAccount f.alice, [f.alice])]
 
   pool' <- query @MockHolding f.custodian
   poolDs' <- poolDisclosures f
@@ -184,7 +185,7 @@ actionsReportEventsToTheirParties = script do
       minAssetsOut = None
       actors = [f.alice]
       extraArgs = redeemArgs f (map (toInterfaceContractId . fst) pool') aliceShares'
-  reported redeemed === [((Withdrew with assets = 5.0; shares = 5.0; fromRequest = None), basicAccount f.alice, basicAccount bob, [f.alice, bob])]
+  reported redeemed === [((Withdrew with assets = 5.0; shares = 5.0; fee = 0.0; priceShares = atPrice; priceAssets = atPrice; fromRequest = None; batch = None), basicAccount f.alice, basicAccount bob, [f.alice, bob])]
 
   query @VaultLog f.registrar >>= (=== []) . map snd
 

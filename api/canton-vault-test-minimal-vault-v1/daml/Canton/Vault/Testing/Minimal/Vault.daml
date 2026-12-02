@@ -223,7 +223,9 @@ enter v self sender receiver actors args assets issued = do
     holding = HoldingView with account = receiver; instrumentId = v.shares; amount = issued; lock = None; meta = emptyMetadata
   archive (fromInterfaceContractId @MinimalVault self)
   next <- create v with totalShares = v.totalShares + issued; totalAssets = v.totalAssets + assets
-  record v sender receiver actors (Deposited with assets; shares = issued; fromRequest = None)
+  record v sender receiver actors (Deposited with
+    assets; shares = issued; fee = 0.0; fromRequest = None; batch = None
+    priceShares = v.totalShares + offset; priceAssets = v.totalAssets + offset)
   pure VaultActionResult with
     vaultCid = Some (toInterfaceContractId next); assets; shares = issued
     holdingCids = [toInterfaceContractId token]; meta = emptyMetadata
@@ -238,7 +240,9 @@ leave v self owner receiver actors args assets burned = do
   transferUnderlying v args v.custodian receiver assets (cidsAt poolKey args)
   archive (fromInterfaceContractId @MinimalVault self)
   next <- create v with totalShares = v.totalShares - burned; totalAssets = v.totalAssets - assets
-  record v owner receiver actors (Withdrew with assets; shares = burned; fromRequest = None)
+  record v owner receiver actors (Withdrew with
+    assets; shares = burned; fee = 0.0; fromRequest = None; batch = None
+    priceShares = v.totalShares + offset; priceAssets = v.totalAssets + offset)
   pure VaultActionResult with
     vaultCid = Some (toInterfaceContractId next); assets; shares = burned; holdingCids = []; meta = emptyMetadata
 
