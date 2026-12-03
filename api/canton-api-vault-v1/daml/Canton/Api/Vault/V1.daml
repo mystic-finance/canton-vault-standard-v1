@@ -249,6 +249,11 @@ fillOrderKey = "canton-vault/fill-order"
 -- share accounting, limits and instant actions. Every conformant vault
 -- implements it, including vaults whose deposits or redemptions are queued.
 --
+-- Instant withdrawals and redemptions pay from the `custodian` account's
+-- holdings, so exits made at once can spend the same holding, and all but one
+-- fail. A vault that expects many owners to exit at once SHOULD queue its
+-- redemptions.
+--
 -- Every read method and instant action names a `VaultPrice`, and prices at it.
 -- A vault MUST fail if the price is not one it published for itself, with its
 -- `vaultRegistrar` and `vaultId`.
