@@ -44,6 +44,8 @@ data Env = Env with
   vaultCid : ContractId R.ReferenceQueuedRedeemVault
   priceCid : ContractId ReferencePrice
   vaultId : Text
+  shareId : Text
+    -- ^ The id of the shares the vault issues: its own, or its share class's.
 
 window : RelTime
 window = days 1
@@ -91,7 +93,7 @@ setupWithFee redeemFeeBps = do
       fillOrder = "discretionary"
   priceCid <- submit (actAs [registrar, custodian]) do
     createCmd (firstPrice vaultId registrar custodian [venue] 100.0 100.0 None now (addRelTime now (hours 1)))
-  let env = Env with usd; shares; registrar; custodian; venue; alice; vaultCid; priceCid; vaultId
+  let env = Env with usd; shares; registrar; custodian; venue; alice; vaultCid; priceCid; vaultId; shareId = vaultId
   _ <- holdingOf custodian usd.admin (usdId env) 60.0
   _ <- holdingOf custodian usd.admin (usdId env) 40.0
   _ <- holdingOf alice registrar (sharesId env) 100.0
@@ -102,7 +104,7 @@ setup = setupWithFee 0
 
 usdId, sharesId : Env -> V2.InstrumentId
 usdId env = V2.InstrumentId with admin = env.usd.admin; id = "USD"
-sharesId env = V2.InstrumentId with admin = env.registrar; id = env.vaultId
+sharesId env = V2.InstrumentId with admin = env.registrar; id = env.shareId
 
 settlementOf : Env -> V2.SettlementInfo
 settlementOf env = V2.SettlementInfo with
@@ -991,7 +993,7 @@ anotherVault env vaultId = do
     createCmd vault with vaultId; custodian = basicAccount custodian; shareInstrument = vault.shareInstrument with id = vaultId
   priceCid <- submit (actAs [env.registrar, custodian]) do
     createCmd price with vaultId; custodianOwners = [custodian]
-  let other = env with vaultCid; priceCid; vaultId; custodian
+  let other = env with vaultCid; priceCid; vaultId; custodian; shareId = vaultId
   _ <- holdingOf custodian env.usd.admin (usdId env) 100.0
   _ <- holdingOf env.alice env.registrar (sharesId other) 100.0
   pure other

@@ -60,12 +60,12 @@ template ReferenceQueuedRedeemVault
     observer executors
 
     ensure isSome custodian.owner
-        && shareInstrument == V2.InstrumentId with admin = vaultRegistrar; id = vaultId
+        && shareInstrument == V2.InstrumentId with admin = vaultRegistrar; id = shareIdOf vaultId pricing
         && depositFeeBps >= 0 && depositFeeBps <= 10000
         && redeemFeeBps >= 0 && redeemFeeBps <= 10000
         && executors /= []
         && validPriceLimits priceLimits
-        && validQueuedPricing vaultRegistrar pricing
+        && validPricing vaultRegistrar pricing
 
     -- Pricing, deposits and the period accounting are the instant vault's.
     interface instance Vault for ReferenceQueuedRedeemVault where

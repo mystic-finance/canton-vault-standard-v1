@@ -1,9 +1,8 @@
 -- | A reference vault: one underlying, a price computed or attested and fixed per period, instant settlement.
 module Canton.Vault.Reference.V1 where
 
-import DA.Action (when)
 import DA.Foldable (forA_)
-import DA.List (dedup, sort, unique)
+import DA.List (dedup, unique)
 import DA.Optional (fromOptional, isNone, isSome, listToOptional, optionalToList)
 import DA.TextMap qualified as TextMap
 import DA.Time (RelTime, addRelTime, isLedgerTimeLT, seconds)
@@ -87,12 +86,6 @@ validPricing registrar pricing = case pricing of
   OraclePricing {oracle, maxAge} -> oracle /= registrar && maxAge > seconds 0
   ClassPricing {} -> True
 
--- | A queued vault prices from its pool or an oracle; a share class opens instant vaults only.
-validQueuedPricing : Party -> Pricing -> Bool
-validQueuedPricing registrar pricing = case pricing of
-  ClassPricing {} -> False
-  _ -> validPricing registrar pricing
-
 -- | The id of the shares a vault issues: its own, or its class's.
 shareIdOf : Text -> Pricing -> Text
 shareIdOf vaultId pricing = case pricing of
@@ -117,98 +110,6 @@ template RateAttestation
       -- ^ Consume the attestation, so no roll uses it twice.
       controller vaultRegistrar
       do pure this
-
--- | An oracle's valuation of a share class: one share's price in each member's underlying, at one time.
-template ClassValuation
-  with
-    oracle : Party
-    vaultRegistrar : Party
-    classId : Text
-    pricesPerShare : [(Text, Decimal)]
-      -- ^ The price of one share in each member's underlying, by vault id.
-    effectiveAt : Time
-    attestationId : Text
-  where
-    signatory oracle
-    observer vaultRegistrar
-
-    choice ClassValuation_Use : ClassValuation
-      -- ^ Consume the valuation, so no roll uses it twice.
-      controller vaultRegistrar
-      do pure this
-
--- | Vaults in different underlyings that issue one share instrument, each period opened together from one valuation.
-template ShareClass
-  with
-    classId : Text
-    vaultRegistrar : Party
-    custodianOwners : [Party]
-      -- ^ The owners of every member's custodian account, who sign each member's price.
-    members : [Text]
-      -- ^ The ids of the vaults in the class.
-    oracle : Party
-      -- ^ The party whose valuations price the class.
-    maxAge : RelTime
-      -- ^ The oldest a valuation may be when a roll uses it.
-  where
-    signatory vaultRegistrar, custodianOwners
-
-    ensure oracle /= vaultRegistrar
-
-    nonconsuming choice ShareClass_Open : [ContractId ReferencePrice]
-      -- ^ Open every member's next period from one valuation, counting the shares all of them issued.
-      with
-        closedCids : [ContractId ClosedPeriod]
-        flowCids : [ContractId PeriodFlow]
-        valuationCid : ContractId ClassValuation
-        validUntil : Time
-      controller vaultRegistrar
-      do openClass this True closedCids flowCids valuationCid validUntil
-
-    nonconsuming choice ShareClass_OpenBeyondLimits : [ContractId ReferencePrice]
-      -- ^ Open the members' next periods at prices outside their limits, on the custodians' word as well.
-      with
-        closedCids : [ContractId ClosedPeriod]
-        flowCids : [ContractId PeriodFlow]
-        valuationCid : ContractId ClassValuation
-        validUntil : Time
-      controller vaultRegistrar, custodianOwners
-      do openClass this False closedCids flowCids valuationCid validUntil
-
--- | Each member's next price from one valuation, held within the member's limits or not.
-openClass : ShareClass -> Bool -> [ContractId ClosedPeriod] -> [ContractId PeriodFlow] -> ContractId ClassValuation -> Time -> Update [ContractId ReferencePrice]
-openClass ShareClass {classId, members, oracle, maxAge} withinLimits closedCids flowCids valuationCid validUntil = do
-  now <- getTime
-  require "period ends in the future" (validUntil > now)
-  closed <- forA closedCids $ \cid -> do
-    c <- fetch cid
-    archive cid
-    pure c
-  require "every member is opened, once" (sort (map (.price.vaultId) closed) == sort members)
-  forA_ closed $ \c -> require' ("vault.pricing", c.vault.pricing) isEqualR ("class pricing", ClassPricing classId)
-  let terms c = (c.price.totalShares, c.price.rate.accrual)
-  shares <- case closed of
-    first :: rest | all ((== terms first) . terms) rest -> pure first.price.totalShares
-    _ -> fail "the members' prices agree on the shares and accrual"
-  flows <- forA flowCids $ \cid -> do
-    flow <- fetch cid
-    require "the flow is a member's" (flow.vaultId `elem` members)
-    archive cid
-    pure flow
-  let total = shares + sum (map (.sharesDelta) flows)
-  v <- exercise valuationCid ClassValuation_Use
-  require' ("valuation.oracle", v.oracle) isEqualR ("oracle", oracle)
-  require' ("valuation.classId", v.classId) isEqualR ("classId", classId)
-  let input = PriceInput with authority = oracle; subject = classId; effectiveAt = v.effectiveAt; attestationId = v.attestationId
-  forA closed $ \c -> do
-    requireFresh maxAge c.price v.effectiveAt now
-    pricePerShare <- case lookup c.price.vaultId v.pricesPerShare of
-      Some pps -> pure pps
-      None -> fail "the valuation prices every member"
-    assets <- attestedAssets pricePerShare total
-    let next = nextPrice c.price total assets [input] now validUntil
-    when withinLimits (requirePriceWithinLimits c.vault.priceLimits c.price next)
-    create next
 
 -- | What a roll prices the next period from: the pool for a vault priced from it, an attestation for one priced
 -- by an oracle.

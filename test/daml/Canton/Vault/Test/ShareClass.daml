@@ -9,14 +9,13 @@ import Daml.Script
 import Canton.Api.Vault.V1
 import Canton.Vault.Reference.V1
 import Canton.Vault.Reference.Share
+import Canton.Vault.Reference.ShareClass
 import Canton.Vault.Test.Attested (maxExits, redeemFrom)
 import Canton.Vault.Test.Deposit
 import Canton.Vault.Test.Limits (failsWith, lidoLimits)
 import Canton.Vault.Test.MockToken
 import Canton.Vault.Test.Periods (deposit)
 import Canton.Vault.Test.Prices
-import Canton.Vault.Test.QueuedDeposit qualified as QD
-import Canton.Vault.Test.QueuedRedeem qualified as QR
 
 import Splice.Api.Token.HoldingV2 qualified as V2
 import Splice.TokenStandard.Utils (basicAccount)
@@ -94,7 +93,7 @@ openUntil c period closedCids valuationCid = do
   now <- getTime
   trySubmit c.usd.registrar do
     exerciseCmd c.classCid ShareClass_Open with
-      closedCids; flowCids = map fst flows; valuationCid; validUntil = addRelTime now period
+      closed = map InstantMember closedCids; flowCids = map fst flows; valuationCid; validUntil = addRelTime now period
 
 openWith : Class -> [ContractId ClosedPeriod] -> ContractId ClassValuation -> Script (Either SubmitError [ContractId ReferencePrice])
 openWith c = openUntil c (hours 2)
@@ -240,7 +239,7 @@ aClassMovesBeyondItsLimitsOnlyWithTheCustodians = script do
   flows <- query @PeriodFlow c.usd.registrar
   now <- getTime
   let beyond = exerciseCmd c.classCid ShareClass_OpenBeyondLimits with
-        closedCids = closed; flowCids = map fst flows; valuationCid = v; validUntil = addRelTime now (hours 2)
+        closed = map InstantMember closed; flowCids = map fst flows; valuationCid = v; validUntil = addRelTime now (hours 2)
   alone <- trySubmit c.usd.registrar beyond
   case alone of
     Left _ -> pure ()
@@ -268,19 +267,3 @@ registrarCannotValueItsOwnClass = script do
     createCmd ShareClass with
       classId = "class-1"; vaultRegistrar = registrar; custodianOwners = [c.usd.custodian, c.cad.custodian]
       members = ["class-usd", "class-cad"]; oracle = registrar; maxAge = days 1
-
--- | A queued vault opens its periods by itself, so it cannot be in a share class.
-queuedVaultsAreNotInAClass : Script ()
-queuedVaultsAreNotInAClass = script do
-  qd <- QD.setup
-  Some d <- queryContractId qd.registrar qd.vaultCid
-  let depositVault pricing = createCmd d with vaultId = "class-q"; shareInstrument = (d.shareInstrument with id = "class-q"); pricing
-  _ <- submit (actAs [qd.registrar, qd.custodian]) (depositVault PoolPricing)
-  failsWith "Template precondition violated" =<<
-    trySubmit (actAs [qd.registrar, qd.custodian]) (depositVault (ClassPricing with classId = "class-q"))
-  qr <- QR.setup
-  Some r <- queryContractId qr.registrar qr.vaultCid
-  let redeemVault pricing = createCmd r with vaultId = "class-q"; shareInstrument = (r.shareInstrument with id = "class-q"); pricing
-  _ <- submit (actAs [qr.registrar, qr.custodian]) (redeemVault PoolPricing)
-  failsWith "Template precondition violated" =<<
-    trySubmit (actAs [qr.registrar, qr.custodian]) (redeemVault (ClassPricing with classId = "class-q"))

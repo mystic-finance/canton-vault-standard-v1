@@ -32,8 +32,9 @@ class (`ShareClass`). The class opens every member's period together, from one
 oracle valuation that prices a share in each member's underlying, counting the
 shares all of them issued, so a share deposited in one member redeems in another
 for the same value. A member cannot open a period on its own, and pays out only
-from its own pool. Share classes take instant vaults; a queued vault opens its
-periods by itself.
+from its own pool. Members may be instant or queued: the class records each
+queued member's struck price, and gives a queued-redemption member the allotments
+it fills, as its own roll would.
 
 Every quantity rounds in the vault's favour, and a deposit that would mint zero
 shares is rejected. Without accrual no action reads the clock: the period's end
