@@ -1,6 +1,7 @@
 -- | Anyone may open the minimal vault's next period, and what opens, its growth included, depends only on the vault.
 module Canton.Vault.Testing.Minimal.Advance where
 
+import DA.List (head, last, sortOn)
 import DA.Optional (fromSome)
 import DA.Time (addRelTime, hours, microseconds, minutes)
 import Daml.Script
@@ -17,6 +18,8 @@ data Setup = Setup with
   vaultCid : ContractId MinimalVault
   vault : MinimalVault
   disclosed : Disclosure
+  bookCids : [ContractId MinimalBook]
+  bookDisclosures : [Disclosure]
 
 -- | A vault with totals and an hour-long period, and a party with no stake in it.
 setup : Script Setup
@@ -33,14 +36,19 @@ setup = do
         underlying = InstrumentId with admin = usd; id = "USD"
         shares = InstrumentId with admin = registrar; id = "minimal-1"
         transferFactory = toInterfaceContractId rules; totalShares = 10.0; totalAssets = 12.0
-        validFrom = now; validUntil = addRelTime now (hours 1); growthPerSecond = 0.000001
+        validFrom = now; validUntil = addRelTime now (hours 1); growthPerSecond = 0.000001; books = 2
   vaultCid <- submit (actAs [registrar, custodian]) (createCmd vault)
+  bookCids <- submit registrar (forA (emptyBooks vault) createCmd)
+  bookDisclosures <- forA bookCids (fmap fromSome . queryDisclosure registrar)
   disclosed <- fromSome <$> queryDisclosure registrar vaultCid
   pure Setup with ..
 
 advanceBy : Setup -> Party -> Script (Either SubmitError (ContractId MinimalVault))
-advanceBy s party = trySubmit (actAs party <> disclose s.disclosed) do
-  exerciseCmd s.vaultCid MinimalVault_Advance with caller = party
+advanceBy s party = advanceWith s party s.bookCids s.bookDisclosures
+
+advanceWith : Setup -> Party -> [ContractId MinimalBook] -> [Disclosure] -> Script (Either SubmitError (ContractId MinimalVault))
+advanceWith s party bookCids ds = trySubmit (actAs party <> discloseMany (s.disclosed :: ds)) do
+  exerciseCmd s.vaultCid MinimalVault_Advance with caller = party; bookCids
 
 -- | The period after the vault's: an hour from where it ended, with an hour's growth of 0.0001% a second.
 nextOf : MinimalVault -> MinimalVault
@@ -77,3 +85,33 @@ aSecondAdvanceIsRefused = do
   setTime s.vault.validUntil
   _ <- openedBy s s.stranger
   refusedFor "a second advance of the same vault" "NotActive" =<< advanceBy s s.registrar
+
+-- | An advance folds in every book and opens empty ones for the next period.
+anAdvanceFoldsEveryBook : Script ()
+anAdvanceFoldsEveryBook = do
+  s <- setup
+  [first, second] <- pure s.bookCids
+  let firstD = head s.bookDisclosures
+  filled <- submit s.registrar (archiveCmd second *> createCmd (last (emptyBooks s.vault)) with shares = 1.0; assets = 1.0)
+  filledD <- fromSome <$> queryDisclosure s.registrar filled
+  setTime s.vault.validUntil
+  cid <- either (abort . show) pure =<< advanceWith s s.stranger [first, filled] [firstD, filledD]
+  Some next <- queryContractId s.registrar cid
+  assertMsg ("opened " <> show next) (next == (nextOf s.vault) with totalShares = 11.0; totalAssets = 13.0468)
+  books <- query @MinimalBook s.registrar
+  assertMsg ("books " <> show books) (sortOn (.index) (map snd books) == emptyBooks next)
+
+anAdvanceLeavingOutABookIsRefused : Script ()
+anAdvanceLeavingOutABookIsRefused = do
+  s <- setup
+  setTime s.vault.validUntil
+  refusedFor "an advance without every book" "every book is folded, once" =<< advanceWith s s.stranger (take 1 s.bookCids) (take 1 s.bookDisclosures)
+
+anAdvanceWithAnotherPeriodsBookIsRefused : Script ()
+anAdvanceWithAnotherPeriodsBookIsRefused = do
+  s <- setup
+  stale <- submit s.registrar (createCmd (last (emptyBooks s.vault)) with periodStart = addRelTime s.vault.validFrom (hours (-1)))
+  staleD <- fromSome <$> queryDisclosure s.registrar stale
+  setTime s.vault.validUntil
+  refusedFor "an advance with another period's book" "a book of the vault's current period" =<<
+    advanceWith s s.stranger (take 1 s.bookCids <> [stale]) (take 1 s.bookDisclosures <> [staleD])

@@ -23,6 +23,7 @@ APIs and `daml-script`. It knows nothing about any particular implementation.
 | `actorsBeyondTheAccountAreRefused` | The actors must be exactly the sender's or owner's parties. |
 | `anAccountWithNoOwnerIsRefused` | An account with no owner is refused everywhere, and `maxDeposit`/`maxMint` are zero for it. |
 | `aBasicAccountIsAccepted` | A party's basic account deposits and redeems, instantly or through a request as the vault offers each direction, and the instant paths' max methods leave room for it. |
+| `actionsLeaveTheVaultInPlace` | No deposit, mint, withdrawal, redemption or request archives the vault contract. |
 | `thePoolSitsInTheCustodianAccount` | The view's `custodian` account has an owner; a deposit, instant or queued, lands in it, and an instant redemption pays from it. |
 | `actionsMoveTheAccountsNamed` | Shares and payouts go to the accounts named. |
 | `nothingIsIssuedForNothing` | A deposit or mint that would issue no shares fails. |

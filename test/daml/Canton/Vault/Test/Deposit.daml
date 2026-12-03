@@ -179,8 +179,6 @@ firstDepositMintsAtPar = script do
 
   result.assets === 100.0
   result.shares === 100.0
-  -- Nonconsuming: a deposit does not rewrite the vault.
-  result.vaultCid === None
   pure ()
 
 -- | A deposit minting fewer shares than asked for is rejected.

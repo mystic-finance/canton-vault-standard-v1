@@ -158,9 +158,6 @@ delegationKey = "canton-vault/delegation"
 
 -- | The result of an instant deposit, mint, withdrawal or redemption.
 data VaultActionResult = VaultActionResult with
-    vaultCid : Optional (ContractId Vault)
-      -- ^ The vault's new contract, set only when the implementation rewrote
-      -- the vault.
     assets : Decimal
       -- ^ The units of the underlying that moved.
     shares : Decimal
@@ -290,6 +287,12 @@ fillOrderKey = "canton-vault/fill-order"
 -- `Vault_Deposit`, `Vault_Mint` and `Vault_RequestDeposit` MUST fail for one.
 -- Whether an owner without it may still withdraw or redeem is the vault's own,
 -- and its max methods say so.
+--
+-- A vault MUST NOT archive its contract in `Vault_Deposit`, `Vault_Mint`,
+-- `Vault_Withdraw`, `Vault_Redeem`, `Vault_RequestDeposit` or
+-- `Vault_RequestRedeem`, so users acting at once don't fail each other's
+-- actions, and choices it adds for its own roles, such as filling requests,
+-- SHOULD NOT archive it either.
 --
 -- Choices a vault adds for its own roles, such as filling requests or publishing
 -- a price, MUST NOT let a caller give itself a role or choose the outcome: their

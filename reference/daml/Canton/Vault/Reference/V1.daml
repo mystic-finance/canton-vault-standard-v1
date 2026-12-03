@@ -444,7 +444,6 @@ template ReferenceVault
         recordEvent this arg.sender arg.actors arg.receiver
           (instantDeposit arg.assets shares (arg.assets - net) p assets')
         pure VaultActionResult with
-          vaultCid = None
           assets = arg.assets
           shares
           holdingCids = [toInterfaceContractId holdingCid]
@@ -470,7 +469,6 @@ template ReferenceVault
         recordEvent this arg.sender arg.actors arg.receiver
           (instantDeposit assets arg.shares (assets - cost) p assets')
         pure VaultActionResult with
-          vaultCid = None
           assets
           shares = arg.shares
           holdingCids = [toInterfaceContractId holdingCid]
@@ -494,7 +492,6 @@ template ReferenceVault
         recordEvent this arg.owner arg.actors arg.receiver
           (instantWithdrawal arg.assets shares (gross - arg.assets) p assets')
         pure VaultActionResult with
-          vaultCid = None
           assets = arg.assets
           shares
           holdingCids
@@ -519,7 +516,6 @@ template ReferenceVault
         recordEvent this arg.owner arg.actors arg.receiver
           (instantWithdrawal assets arg.shares (gross - assets) p assets')
         pure VaultActionResult with
-          vaultCid = None
           assets
           shares = arg.shares
           holdingCids

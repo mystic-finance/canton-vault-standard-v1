@@ -23,6 +23,7 @@ properties =
   , ("actorsWithoutTheAccountAreRefused", actorsWithoutTheAccountAreRefused)
   , ("anAccountWithNoOwnerIsRefused", anAccountWithNoOwnerIsRefused)
   , ("aBasicAccountIsAccepted", aBasicAccountIsAccepted)
+  , ("actionsLeaveTheVaultInPlace", actionsLeaveTheVaultInPlace)
   , ("thePoolSitsInTheCustodianAccount", thePoolSitsInTheCustodianAccount)
   , ("actionsMoveTheAccountsNamed", actionsMoveTheAccountsNamed)
   , ("theVirtualOffsetIsTheSmallestUnit", theVirtualOffsetIsTheSmallestUnit)

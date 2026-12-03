@@ -1,10 +1,11 @@
--- | A minimal vault, independent of the reference: instant both ways, no fees, totals kept live on the contract,
--- which every action rewrites and which is its own price. Shares and the underlying are Splice test tokens.
+-- | A minimal vault, independent of the reference: instant both ways, no fees, totals fixed for each period on the
+-- contract, which is its own price. Each action adds what it moved to one of the vault's books, and opening a period
+-- folds them all in. Shares and the underlying are Splice test tokens.
 module Canton.Vault.Testing.Minimal.Vault where
 
 import DA.Action (filterA, when)
 import DA.Foldable (forA_)
-import DA.List (dedup)
+import DA.List (dedup, sort)
 import DA.Numeric qualified as N
 import DA.Optional (isNone, isSome, optional, optionalToList)
 import DA.TextMap qualified as TextMap
@@ -19,11 +20,13 @@ import Canton.Api.Vault.V1
 import Canton.Vault.Delegation.V1
 import Canton.Api.Vault.EventLog.V1
 
--- | The context keys this vault reads: the sender's holdings, the owner's shares, and the pool paid out from.
-fundsKey, sharesKey, poolKey : Text
+-- | The context keys this vault reads: the sender's holdings, the owner's shares, the pool paid out from, and the
+-- book the action is added to.
+fundsKey, sharesKey, poolKey, bookKey : Text
 fundsKey = "minimal-vault/funds"
 sharesKey = "minimal-vault/shares"
 poolKey = "minimal-vault/pool"
+bookKey = "minimal-vault/book"
 
 ulp : Decimal
 ulp = 0.0000000001
@@ -57,6 +60,8 @@ template MinimalVault
     validFrom : Time
     validUntil : Time
     growthPerSecond : Decimal
+    books : Int
+      -- ^ How many books actions spread over, so actions at once rarely name the same one.
   where
     signatory registrar, optionalToList custodian.owner
     ensure isSome custodian.owner && shares == InstrumentId with admin = registrar; id = vaultId
@@ -92,7 +97,7 @@ template MinimalVault
         ownPrice this arg.priceCid
         let issued = toShares this arg.assets
         forA_ arg.minSharesOut $ \m -> when (issued < m) (fail vaultSlippageExceeded)
-        enter this self arg.sender arg.receiver arg.actors arg.extraArgs arg.assets issued
+        enter this arg.sender arg.receiver arg.actors arg.extraArgs arg.assets issued
 
       vault_mintImpl self arg = orDelegated arg.actors arg.sender arg.extraArgs
         (\auth -> snd <$> exercise auth VaultDelegateAuth_Mint with
@@ -100,7 +105,7 @@ template MinimalVault
         ownPrice this arg.priceCid
         let cost = roundUp arg.shares (totalAssets + offset) (totalShares + offset)
         forA_ arg.maxAssetsIn $ \m -> when (cost > m) (fail vaultSlippageExceeded)
-        enter this self arg.sender arg.receiver arg.actors arg.extraArgs cost arg.shares
+        enter this arg.sender arg.receiver arg.actors arg.extraArgs cost arg.shares
 
       vault_withdrawImpl self arg = orDelegated arg.actors arg.owner arg.extraArgs
         (\auth -> snd <$> exercise auth VaultDelegateAuth_Withdraw with
@@ -108,7 +113,7 @@ template MinimalVault
         ownPrice this arg.priceCid
         let burned = roundUp arg.assets (totalShares + offset) (totalAssets + offset)
         forA_ arg.maxSharesIn $ \m -> when (burned > m) (fail vaultSlippageExceeded)
-        leave this self arg.owner arg.receiver arg.actors arg.extraArgs arg.assets burned
+        leave this arg.owner arg.receiver arg.actors arg.extraArgs arg.assets burned
 
       vault_redeemImpl self arg = orDelegated arg.actors arg.owner arg.extraArgs
         (\auth -> snd <$> exercise auth VaultDelegateAuth_Redeem with
@@ -116,7 +121,7 @@ template MinimalVault
         ownPrice this arg.priceCid
         let paid = toAssets this arg.shares
         forA_ arg.minAssetsOut $ \m -> when (paid < m) (fail vaultSlippageExceeded)
-        leave this self arg.owner arg.receiver arg.actors arg.extraArgs paid arg.shares
+        leave this arg.owner arg.receiver arg.actors arg.extraArgs paid arg.shares
 
       vault_publicFetchImpl _ _ = pure (view (toInterface @Vault this))
       vault_publicConvertToAssetsImpl _ arg = toAssets this arg.shares <$ ownPrice this arg.priceCid
@@ -132,31 +137,87 @@ template MinimalVault
       -- ^ Opens a new rate period.
       with
         until : Time
+        bookCids : [ContractId MinimalBook]
       controller registrar
       do
         now <- getTime
-        create this with validFrom = now; validUntil = until
+        next <- folded this bookCids
+        reopen next with validFrom = now; validUntil = until
 
     choice MinimalVault_Advance : ContractId MinimalVault
       -- ^ Opens the next period for any caller once this one ends; assets grow over this period's length.
       with
         caller : Party
+        bookCids : [ContractId MinimalBook]
       controller caller
       do
         open <- isLedgerTimeLT validUntil
         when open (fail "the period has not ended")
+        next <- folded this bookCids
         let length = subTime validUntil validFrom
             seconds = intToDecimal (convertRelTimeToMicroseconds length) / 1000000.0
-        create this with
+        reopen next with
           validFrom = validUntil; validUntil = addRelTime validUntil length
-          totalAssets = totalAssets * (1.0 + growthPerSecond * seconds)
+          totalAssets = next.totalAssets * (1.0 + growthPerSecond * seconds)
 
     choice MinimalVault_Revalue : ContractId MinimalVault
       -- ^ Books a change in the pool's value from outside vault actions.
       with
         assets : Decimal
+        bookCids : [ContractId MinimalBook]
       controller registrar, optionalToList custodian.owner
-      do create this with totalAssets = assets
+      do
+        next <- folded this bookCids
+        reopen next with totalAssets = assets
+
+-- | What the actions that named it moved in one period: one of the vault's books.
+template MinimalBook
+  with
+    registrar : Party
+    vaultId : Text
+    periodStart : Time
+    index : Int
+    shares : Decimal
+    assets : Decimal
+  where
+    signatory registrar
+
+-- | The empty books of the vault's period.
+emptyBooks : MinimalVault -> [MinimalBook]
+emptyBooks v =
+  [MinimalBook with registrar = v.registrar; vaultId = v.vaultId; periodStart = v.validFrom; index; shares = 0.0; assets = 0.0 | index <- [0 .. v.books - 1]]
+
+-- | Fails unless the book is one of the vault's for its current period.
+requireCurrent : MinimalVault -> MinimalBook -> Update ()
+requireCurrent v b = assertMsg "a book of the vault's current period" (b.vaultId == v.vaultId && b.periodStart == v.validFrom)
+
+-- | The vault with this period's books folded into its totals, each book once.
+folded : MinimalVault -> [ContractId MinimalBook] -> Update MinimalVault
+folded v bookCids = do
+  bs <- forA bookCids $ \cid -> do
+    b <- fetch cid
+    requireCurrent v b
+    archive cid
+    pure b
+  assertMsg "every book is folded, once" (sort (map (.index) bs) == [0 .. v.books - 1])
+  pure v with totalShares = v.totalShares + sum (map (.shares) bs); totalAssets = v.totalAssets + sum (map (.assets) bs)
+
+-- | Creates the vault for its new period, with empty books.
+reopen : MinimalVault -> Update (ContractId MinimalVault)
+reopen v = do
+  forA_ (emptyBooks v) create
+  create v
+
+-- | Adds what an action moved to the one book it names.
+addToBook : MinimalVault -> ExtraArgs -> Decimal -> Decimal -> Update ()
+addToBook v args shares assets = case cidsAt bookKey args of
+  [cid] -> do
+    b <- fetch cid
+    requireCurrent v b
+    archive cid
+    _ <- create b with shares = b.shares + shares; assets = b.assets + assets
+    pure ()
+  _ -> fail "an action names one book"
 
 -- | Fails unless the price is this vault's, which is the vault contract itself.
 ownPrice : MinimalVault -> ContractId VaultPrice -> Update ()
@@ -212,8 +273,8 @@ transferUnderlying v args from to amount inputs = do
     TransferInstructionResult_Completed {} -> pure ()
     _ -> fail "the underlying transfer did not complete"
 
-enter : MinimalVault -> ContractId Vault -> Account -> Account -> [Party] -> ExtraArgs -> Decimal -> Decimal -> Update VaultActionResult
-enter v self sender receiver actors args assets issued = do
+enter : MinimalVault -> Account -> Account -> [Party] -> ExtraArgs -> Decimal -> Decimal -> Update VaultActionResult
+enter v sender receiver actors args assets issued = do
   requireOpen v
   requireAccounts sender receiver actors
   assertMsg "the receiver's parties act" (all (`elem` actors) (parties receiver))
@@ -221,30 +282,28 @@ enter v self sender receiver actors args assets issued = do
   transferUnderlying v args sender v.custodian assets (cidsAt fundsKey args)
   token <- create Token with
     holding = HoldingView with account = receiver; instrumentId = v.shares; amount = issued; lock = None; meta = emptyMetadata
-  archive (fromInterfaceContractId @MinimalVault self)
-  next <- create v with totalShares = v.totalShares + issued; totalAssets = v.totalAssets + assets
+  addToBook v args issued assets
   record v sender receiver actors (Deposited with
     assets; shares = issued; fee = 0.0; fromRequest = None; batch = None
     priceShares = v.totalShares + offset; priceAssets = v.totalAssets + offset)
   pure VaultActionResult with
-    vaultCid = Some (toInterfaceContractId next); assets; shares = issued
+    assets; shares = issued
     holdingCids = [toInterfaceContractId token]; meta = emptyMetadata
 
-leave : MinimalVault -> ContractId Vault -> Account -> Account -> [Party] -> ExtraArgs -> Decimal -> Decimal -> Update VaultActionResult
-leave v self owner receiver actors args assets burned = do
+leave : MinimalVault -> Account -> Account -> [Party] -> ExtraArgs -> Decimal -> Decimal -> Update VaultActionResult
+leave v owner receiver actors args assets burned = do
   requireOpen v
   requireAccounts owner receiver actors
   assertMsg "the exit pays something" (assets > 0.0 && burned > 0.0)
   burnFrom v owner burned (cidsAt sharesKey args)
   assertMsg "the receiver's parties act" (all (`elem` actors) (parties receiver))
   transferUnderlying v args v.custodian receiver assets (cidsAt poolKey args)
-  archive (fromInterfaceContractId @MinimalVault self)
-  next <- create v with totalShares = v.totalShares - burned; totalAssets = v.totalAssets - assets
+  addToBook v args (negate burned) (negate assets)
   record v owner receiver actors (Withdrew with
     assets; shares = burned; fee = 0.0; fromRequest = None; batch = None
     priceShares = v.totalShares + offset; priceAssets = v.totalAssets + offset)
   pure VaultActionResult with
-    vaultCid = Some (toInterfaceContractId next); assets; shares = burned; holdingCids = []; meta = emptyMetadata
+    assets; shares = burned; holdingCids = []; meta = emptyMetadata
 
 burnFrom : MinimalVault -> Account -> Decimal -> [ContractId Token] -> Update ()
 burnFrom _ _ remaining [] = assertMsg "the shares named cover the burn" (remaining <= 0.0)

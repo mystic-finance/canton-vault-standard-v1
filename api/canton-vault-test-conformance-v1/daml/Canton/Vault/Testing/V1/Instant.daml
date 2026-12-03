@@ -335,6 +335,48 @@ basicRoundTrip d = do
   after <- holdingOf alice v.underlyingInstrument me
   assertMsg "the basic account is paid" (after > before)
 
+-- | No deposit, mint, withdrawal, redemption or request archives the vault contract.
+actionsLeaveTheVaultInPlace : Harness -> Script ()
+actionsLeaveTheVaultInPlace h = do
+  found <- h.deploy plainConfig
+  case found of
+    None -> skip (h.name <> " offers no plain vault")
+    Some d -> do
+      alice <- allocateParty "alice"
+      let me = basic alice
+          inPlace : Text -> Script (Either SubmitError a) -> Script a
+          inPlace = leavesInPlace d
+      v <- viewOf d
+      d.fund alice 100.0
+      case d.queue of
+        Some q | q.deposits -> do
+          r <- inPlace "a deposit request" (requestDeposit d alice me me "in place in" 100.0 None)
+          _ <- fundRequest q r
+          () <$ q.fill
+        _ | Some issue <- d.issue -> issue alice 100.0
+        _ -> do
+          _ <- inPlace "a deposit" (perform d [alice] (Deposit 50.0 me me None))
+          () <$ inPlace "a mint" (perform d [alice] (Mint 10.0 me me None))
+      case d.queue of
+        Some q | q.redemptions -> do
+          shares <- holdingOf alice v.shareInstrument me
+          r <- inPlace "a redeem request" (requestRedeem d alice me me "in place out" shares None)
+          _ <- fundRequest q r
+          () <$ q.fill
+        _ -> do
+          _ <- inPlace "a withdrawal" (perform d [alice] (Withdraw 1.0 me me None))
+          shares <- holdingOf alice v.shareInstrument me
+          () <$ inPlace "a redemption" (perform d [alice] (Redeem shares me me None))
+
+-- | The action's result, failing if it archived the vault contract.
+leavesInPlace : Deployment -> Text -> Script (Either SubmitError a) -> Script a
+leavesInPlace d what act = do
+  vault <- d.vault
+  r <- succeeded what =<< act
+  live <- queryInterfaceContractId d.reader vault
+  assertMsg (what <> " archived the vault contract") (isSome live)
+  pure r
+
 -- | The custodian account on the view has an owner; a deposit lands in it, and an instant redemption pays from it.
 thePoolSitsInTheCustodianAccount : Harness -> Script ()
 thePoolSitsInTheCustodianAccount h = do

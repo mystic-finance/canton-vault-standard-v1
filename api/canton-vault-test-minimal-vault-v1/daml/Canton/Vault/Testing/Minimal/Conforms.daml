@@ -16,7 +16,7 @@ import Splice.Testing.Tokens.TestTokenV2.AccountConfig (accountConfigsContextKey
 import Splice.Testing.Tokens.TestTokenV2.Holding (Token(..))
 import Splice.Testing.Tokens.TestTokenV2.Util (tokenRulesContextKey)
 
-import Canton.Api.Vault.V1 (Vault, VaultPrice)
+import Canton.Api.Vault.V1 (Vault, VaultPrice, Vault_Deposit(..))
 import Canton.Vault.Testing.V1.Harness
 import Canton.Vault.Testing.V1.Read (Method(..), noArgs, readVault, refusedFor, tryReadAt)
 import Canton.Vault.Testing.V1.Suite (conformance)
@@ -42,6 +42,12 @@ deployMinimal = do
       current = do
         vaults <- query @MinimalVault registrar
         pure (head [cid | (cid, v) <- vaults, v.vaultId == vaultId])
+      books = do
+        bs <- query @MinimalBook registrar
+        pure [cid | (cid, b) <- bs, b.vaultId == vaultId]
+      oneBook = do
+        cid <- head <$> books
+        (cid,) . fromSome <$> queryDisclosure registrar cid
       tokensWhere keep party instrument account = do
         held <- query @Token party
         forA [cid | (cid, t) <- held, t.holding.instrumentId == instrument, t.holding.account == account, keep t.holding.lock] $ \cid ->
@@ -56,11 +62,11 @@ deployMinimal = do
       registryArgs = withRegistry rules
       ids cs = AV_List [AV_ContractId (coerceContractId c) | (c, _) <- cs]
       mint = mintToken
-  _ <- submit (actAs [registrar, custodian]) do
-    createCmd MinimalVault with
-      registrar; custodian = pool; vaultId; underlying; shares = shareInstrument
-      transferFactory = toInterfaceContractId rules; totalShares = 0.0; totalAssets = 0.0
-      validFrom = now; validUntil = addRelTime now (hours 1); growthPerSecond = 0.0
+  let vault = MinimalVault with
+        registrar; custodian = pool; vaultId; underlying; shares = shareInstrument
+        transferFactory = toInterfaceContractId rules; totalShares = 0.0; totalAssets = 0.0
+        validFrom = now; validUntil = addRelTime now (hours 1); growthPerSecond = 0.0; books = 4
+  _ <- submit (actAs [registrar, custodian]) (createCmd vault *> forA (emptyBooks vault) createCmd)
   let vaultDisclosed = do
         cid <- current
         fromSome <$> queryDisclosure registrar cid
@@ -72,22 +78,25 @@ deployMinimal = do
     entry = \account -> do
       funds <- owned underlying account
       vd <- vaultDisclosed
+      book <- oneBook
       pure Prepared with
-        extraArgs = registryArgs [(fundsKey, ids funds)]
-        disclosures = vd :: rulesD :: map snd funds
+        extraArgs = registryArgs [(fundsKey, ids funds), (bookKey, ids [book])]
+        disclosures = vd :: rulesD :: snd book :: map snd funds
     exit = \account -> do
       held <- allShares account
       paying <- tokens custodian underlying pool
       vd <- vaultDisclosed
+      book <- oneBook
       pure Prepared with
-        extraArgs = registryArgs [(sharesKey, ids held), (poolKey, ids paying)]
-        disclosures = vd :: rulesD :: map snd held <> map snd paying
+        extraArgs = registryArgs [(sharesKey, ids held), (poolKey, ids paying), (bookKey, ids [book])]
+        disclosures = vd :: rulesD :: snd book :: map snd held <> map snd paying
     nextPeriod = do
       cid <- current
       Some v <- queryContractId registrar cid
       t <- getTime
       when (t < v.validUntil) (setTime v.validUntil)
-      _ <- submit registrar (exerciseCmd cid MinimalVault_Roll with until = addRelTime (max t v.validUntil) (hours 1))
+      bookCids <- books
+      _ <- submit registrar (exerciseCmd cid MinimalVault_Roll with until = addRelTime (max t v.validUntil) (hours 1); bookCids)
       pure []
     changeValue = Some $ \factor -> do
       held <- query @Token custodian
@@ -96,7 +105,8 @@ deployMinimal = do
       forA_ pooled $ \(c, _) -> submit (actAs [usd, custodian]) (archiveCmd c)
       when (total > 0.0) (mintTo pool underlying total)
       cid <- current
-      void $ submit (actAs [registrar, custodian]) (exerciseCmd cid MinimalVault_Revalue with assets = total)
+      bookCids <- books
+      void $ submit (actAs [registrar, custodian]) (exerciseCmd cid MinimalVault_Revalue with assets = total; bookCids)
     queue = None
     issue = None
     lockShares = Some $ \party expiresAt expiresAfter -> do
@@ -142,7 +152,7 @@ aCustodianAccountWithNoOwnerIsRefused = do
       underlying = InstrumentId with admin = usd; id = "USD"
       shares = InstrumentId with admin = registrar; id = "minimal-1"
       transferFactory = toInterfaceContractId rules; totalShares = 0.0; totalAssets = 0.0
-      validFrom = now; validUntil = addRelTime now (hours 1); growthPerSecond = 0.0
+      validFrom = now; validUntil = addRelTime now (hours 1); growthPerSecond = 0.0; books = 4
 
 -- | The vault prices nothing at another vault's price, even one under its own registrar that it can read.
 anotherVaultsPriceIsRefused : Script ()
@@ -156,3 +166,25 @@ anotherVaultsPriceIsRefused = do
     tryReadAt d (toInterfaceContractId sibling) (ConvertToShares 1.0) noArgs
   _ <- readVault d (ConvertToShares 1.0) noArgs
   pure ()
+
+-- | An action adds to exactly one book, of the vault's current period.
+anActionNamesOneCurrentBook : Script ()
+anActionNamesOneCurrentBook = do
+  d <- deployMinimal
+  alice <- allocateParty "alice"
+  let me = Account with owner = Some alice; provider = None; id = ""
+  d.fund alice 10.0
+  vaultCid <- d.vault
+  priceCid <- d.price
+  Some v <- queryContractId d.reader (fromInterfaceContractId @MinimalVault vaultCid)
+  stale <- submit v.registrar (createCmd (head (emptyBooks v)) with periodStart = addRelTime v.validFrom (hours (-1)))
+  staleD <- fromSome <$> queryDisclosure v.registrar stale
+  p <- d.entry me
+  let deposit books ds = trySubmit (actAs alice <> discloseMany (ds <> p.disclosures)) do
+        exerciseCmd vaultCid Vault_Deposit with
+          priceCid; assets = 1.0; sender = me; receiver = me; minSharesOut = None; actors = [alice]
+          extraArgs = p.extraArgs with
+            context = (p.extraArgs.context with values = TextMap.insert bookKey (AV_List books) p.extraArgs.context.values)
+  refusedFor "a deposit naming another period's book" "a book of the vault's current period" =<<
+    deposit [AV_ContractId (coerceContractId stale)] [staleD]
+  refusedFor "a deposit naming no book" "an action names one book" =<< deposit [] []
