@@ -25,8 +25,17 @@ the vault, with optional linear or continuous accrual. Each vault takes its pric
 when it is created: its pool, measured from the custodian's holdings at each
 roll, or an oracle, whose attestation of the price per share each roll uses up.
 An attestation must be the vault's oracle's, for this vault, not from the future
-and newer than the last; how fresh it must be is the operator's choice. Every
-quantity rounds in the vault's favour, and a deposit that would mint zero
+and newer than the last; how fresh it must be is the operator's choice.
+
+Vaults in different underlyings can issue one share instrument as a share
+class (`ShareClass`). The class opens every member's period together, from one
+oracle valuation that prices a share in each member's underlying, counting the
+shares all of them issued, so a share deposited in one member redeems in another
+for the same value. A member cannot open a period on its own, and pays out only
+from its own pool. Share classes take instant vaults; a queued vault opens its
+periods by itself.
+
+Every quantity rounds in the vault's favour, and a deposit that would mint zero
 shares is rejected. Without accrual no action reads the clock: the period's end
 and any expiry are checked as ledger-time bounds, as the token standard checks
 its deadlines, so an action prepared for external signing stays valid until its

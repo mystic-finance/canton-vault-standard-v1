@@ -61,7 +61,7 @@ template ReferenceQueuedDepositVault
         && redeemFeeBps >= 0 && redeemFeeBps <= 10000
         && executors /= []
         && validPriceLimits priceLimits
-        && validPricing vaultRegistrar pricing
+        && validQueuedPricing vaultRegistrar pricing
 
     -- Pricing, redemption and the period accounting are the instant vault's.
     interface instance Vault for ReferenceQueuedDepositVault where

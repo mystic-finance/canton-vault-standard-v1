@@ -84,6 +84,12 @@ data VaultView = VaultView with
       -- ^ The instrument the vault accepts. There is exactly one per vault.
     shareInstrument : InstrumentId
       -- ^ The instrument the vault issues, administered by `vaultRegistrar`.
+      -- Several vaults MAY issue one instrument. Their prices MUST then come
+      -- from one valuation of their combined assets: each period's prices MUST
+      -- have the same `totalShares`, `rate.asOf`, `rate.accrual`, `validFrom`
+      -- and `validUntil`, each `totalAssets` MUST be that valuation in the
+      -- vault's own underlying, and the vaults MUST have the same
+      -- `virtualShares`.
     virtualShares : Decimal
       -- ^ The shares the vault counts on top of `VaultPriceView.totalShares`
       -- when it prices, so a donation cannot profitably inflate the price
@@ -118,10 +124,12 @@ data VaultPriceView = VaultPriceView with
     vaultId : Text
       -- ^ The vault the price is for.
     totalShares : Decimal
-      -- ^ The shares in issue as of `rate.asOf`: a snapshot, not a live total.
+      -- ^ The shares of the share instrument in issue as of `rate.asOf`,
+      -- whichever vault issued them: a snapshot, not a live total.
     totalAssets : Decimal
       -- ^ The value of the vault's assets in the underlying as of `rate.asOf`,
-      -- counting only assets that belong to this vault.
+      -- counting only assets that belong to this vault or to the others that
+      -- issue its share instrument.
     rate : Rate
       -- ^ The share price, fixed for the period below. A rate with an accrual
       -- still moves within the period, but its parameters do not.

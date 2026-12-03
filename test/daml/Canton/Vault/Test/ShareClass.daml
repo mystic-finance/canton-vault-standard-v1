@@ -1,0 +1,286 @@
+-- | Vaults in two underlyings issuing one share instrument, each period opened together from one valuation.
+module Canton.Vault.Test.ShareClass where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.Time (RelTime, addRelTime, days, hours)
+import Daml.Script
+
+import Canton.Api.Vault.V1
+import Canton.Vault.Reference.V1
+import Canton.Vault.Reference.Share
+import Canton.Vault.Test.Attested (maxExits, redeemFrom)
+import Canton.Vault.Test.Deposit
+import Canton.Vault.Test.Limits (failsWith, lidoLimits)
+import Canton.Vault.Test.MockToken
+import Canton.Vault.Test.Periods (deposit)
+import Canton.Vault.Test.Prices
+import Canton.Vault.Test.QueuedDeposit qualified as QD
+import Canton.Vault.Test.QueuedRedeem qualified as QR
+
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.TokenStandard.Utils (basicAccount)
+
+data Class = Class with
+  usd : Fixture
+    -- ^ The member taking dollars.
+  cad : Fixture
+    -- ^ The member taking Canadian dollars, under its own custodian.
+  oracle : Party
+  classCid : ContractId ShareClass
+
+setupClass : Script Class
+setupClass = setupClassLimited wideLimits
+
+setupClassLimited : PriceLimits -> Script Class
+setupClassLimited limits = do
+  registrar <- allocateParty "registrar"
+  usdCustodian <- allocateParty "usdCustodian"
+  cadCustodian <- allocateParty "cadCustodian"
+  underlyingAdmin <- allocateParty "underlyingAdmin"
+  alice <- allocateParty "alice"
+  oracle <- allocateParty "oracle"
+  registryTemplateCid <- submit underlyingAdmin (createCmd MockRegistry with admin = underlyingAdmin)
+  now <- getTime
+  let shares = V2.InstrumentId with admin = registrar; id = "class-1"
+      member vaultId custodian currency = do
+        let underlying = V2.InstrumentId with admin = underlyingAdmin; id = currency
+        vaultTemplateCid <- submit (actAs [registrar, custodian]) do
+          createCmd ReferenceVault with
+            vaultId; vaultRegistrar = registrar; custodian = basicAccount custodian
+            underlyingInstrument = underlying; shareInstrument = shares
+            depositFeeBps = 0; redeemFeeBps = 0; depositCap = None; paused = False
+            underlyingTransferFactory = toInterfaceContractId registryTemplateCid
+            pricing = ClassPricing with classId = "class-1"
+            priceLimits = limits
+        priceCid <- submit (actAs [registrar, custodian]) do
+          createCmd (firstPrice vaultId registrar custodian [] 0.0 0.0 None now (addRelTime now (hours 1)))
+        pure Fixture with
+          registrar; custodian; underlyingAdmin; alice; vaultTemplateCid; priceCid; registryTemplateCid; underlying; shares
+          vaultCid = toInterfaceContractId vaultTemplateCid
+          registryCid = toInterfaceContractId registryTemplateCid
+  usd <- member "class-usd" usdCustodian "USD"
+  cad <- member "class-cad" cadCustodian "CAD"
+  classCid <- submit (actAs [registrar, usdCustodian, cadCustodian]) do
+    createCmd ShareClass with
+      classId = "class-1"; vaultRegistrar = registrar; custodianOwners = [usdCustodian, cadCustodian]
+      members = ["class-usd", "class-cad"]; oracle; maxAge = days 1
+  pure Class with usd; cad; oracle; classCid
+
+-- | One share at a dollar, or a dollar twenty-five Canadian.
+rates : [(Text, Decimal)]
+rates = [("class-usd", 1.0), ("class-cad", 1.25)]
+
+valuation : Class -> Party -> Text -> [(Text, Decimal)] -> RelTime -> Text -> Script (ContractId ClassValuation)
+valuation c oracle classId pricesPerShare age attestationId = do
+  now <- getTime
+  submit oracle do
+    createCmd ClassValuation with
+      oracle; vaultRegistrar = c.usd.registrar; classId; pricesPerShare; attestationId
+      effectiveAt = addRelTime now (negate age)
+
+valued : Class -> [(Text, Decimal)] -> Text -> Script (ContractId ClassValuation)
+valued c prices = valuation c c.oracle "class-1" prices (hours 0)
+
+closeBoth : Class -> Script [ContractId ClosedPeriod]
+closeBoth c = do
+  usd <- closePeriod c.usd c.usd.priceCid
+  cad <- closePeriod c.cad c.cad.priceCid
+  pure [usd, cad]
+
+openUntil : Class -> RelTime -> [ContractId ClosedPeriod] -> ContractId ClassValuation -> Script (Either SubmitError [ContractId ReferencePrice])
+openUntil c period closedCids valuationCid = do
+  flows <- query @PeriodFlow c.usd.registrar
+  now <- getTime
+  trySubmit c.usd.registrar do
+    exerciseCmd c.classCid ShareClass_Open with
+      closedCids; flowCids = map fst flows; valuationCid; validUntil = addRelTime now period
+
+openWith : Class -> [ContractId ClosedPeriod] -> ContractId ClassValuation -> Script (Either SubmitError [ContractId ReferencePrice])
+openWith c = openUntil c (hours 2)
+
+roll : Class -> Text -> Script Class
+roll c attestationId = do
+  v <- valued c rates attestationId
+  closed <- closeBoth c
+  Right [usd, cad] <- openWith c closed v
+  pure c with usd = (c.usd with priceCid = usd); cad = (c.cad with priceCid = cad)
+
+priceViews : Class -> Script (VaultPriceView, VaultPriceView)
+priceViews c = do
+  Some usd <- queryContractId c.usd.registrar c.usd.priceCid
+  Some cad <- queryContractId c.usd.registrar c.cad.priceCid
+  pure (view (toInterface @VaultPrice usd), view (toInterface @VaultPrice cad))
+
+-- | Shares a deposit in one member issued redeem in another for the same value, at prices from one valuation.
+sharesIssuedInOneMemberRedeemInAnother : Script ()
+sharesIssuedInOneMemberRedeemInAnother = script do
+  c0 <- setupClass
+  issued <- deposit c0.usd c0.usd.priceCid c0.usd.alice 100.0
+  issued.shares === 100.0
+  c <- roll c0 "nav-1"
+  (usd, cad) <- priceViews c
+  (usd.totalShares, cad.totalShares) === (100.0, 100.0)
+  (usd.totalAssets, cad.totalAssets) === (100.0, 125.0)
+  cad.rate === usd.rate
+  (cad.validFrom, cad.validUntil) === (usd.validFrom, usd.validUntil)
+  map (\i -> (i.authority, i.subject, i.attestationId)) usd.rate.inputs === [(c.oracle, "class-1", "nav-1")]
+
+  _ <- fundAccount c.cad (basicAccount c.cad.custodian) c.cad.underlying 125.0
+  Right paid <- redeemFrom c.cad c.cad.priceCid 100.0
+  -- A dollar's worth of Canadian dollars per share, less a unit of rounding in the vault's favour.
+  paid.assets === 124.9999999999
+  received <- query @MockHolding c.cad.alice
+  [h.holding.amount | (_, h) <- received, h.holding.instrumentId == c.cad.underlying] === [124.9999999999]
+  left <- query @ShareHolding c.cad.alice
+  length left === 0
+
+  -- The next roll counts the redemption and not the deposit again.
+  c2 <- roll c "nav-2"
+  (usd2, cad2) <- priceViews c2
+  (usd2.totalShares, cad2.totalShares) === (0.0, 0.0)
+
+-- | A member's period opens only with the class's.
+aMemberDoesNotOpenAlone : Script ()
+aMemberDoesNotOpenAlone = script do
+  c <- setupClass
+  closed <- closePeriod c.usd c.usd.priceCid
+  now <- getTime
+  failsWith "the vault is opened with its share class" =<< trySubmit c.usd.registrar do
+    exerciseCmd closed ClosedPeriod_Open with flowCids = []; evidence = PoolHoldings []; validUntil = addRelTime now (hours 2)
+
+everyMemberOpensTogether : Script ()
+everyMemberOpensTogether = script do
+  c <- setupClass
+  v <- valued c rates "nav-1"
+  usd <- closePeriod c.usd c.usd.priceCid
+  failsWith "every member is opened, once" =<< openWith c [usd] v
+
+aClosedPeriodOpensOnce : Script ()
+aClosedPeriodOpensOnce = script do
+  c <- setupClass
+  closed <- closeBoth c
+  Right _ <- openWith c closed =<< valued c rates "nav-1"
+  again <- openWith c closed =<< valued c rates "nav-2"
+  case again of
+    Left _ -> pure ()
+    Right _ -> abort "a closed period opened twice"
+
+-- | A vault the class lists but that is priced otherwise issues other shares, so the class does not open it.
+aMemberPricedOtherwiseIsNotOpened : Script ()
+aMemberPricedOtherwiseIsNotOpened = script do
+  c <- setupClass
+  let registrar = c.usd.registrar
+      custodian = c.cad.custodian
+  now <- getTime
+  solo <- submit (actAs [registrar, custodian]) do
+    createCmd ReferenceVault with
+      vaultId = "solo"; vaultRegistrar = registrar; custodian = basicAccount custodian
+      underlyingInstrument = c.cad.underlying; shareInstrument = (c.cad.shares with id = "solo")
+      depositFeeBps = 0; redeemFeeBps = 0; depositCap = None; paused = False
+      underlyingTransferFactory = c.cad.registryCid; pricing = PoolPricing; priceLimits = wideLimits
+  soloPrice <- submit (actAs [registrar, custodian]) do
+    createCmd (firstPrice "solo" registrar custodian [] 0.0 0.0 None now (addRelTime now (hours 1)))
+  classCid <- submit (actAs [registrar, c.usd.custodian, custodian]) do
+    createCmd ShareClass with
+      classId = "class-1"; vaultRegistrar = registrar; custodianOwners = [c.usd.custodian, custodian]
+      members = ["class-usd", "solo"]; oracle = c.oracle; maxAge = days 1
+  v <- valued c [("class-usd", 1.0), ("solo", 1.0)] "nav-1"
+  usd <- closePeriod c.usd c.usd.priceCid
+  soloClosed <- closePeriod (withVault c.cad solo) soloPrice
+  failsWith "vault.pricing" =<< openWith (c with classCid) [usd, soloClosed] v
+
+-- | Members whose prices disagree on the shares or the accrual are not opened, as their next prices would too.
+membersAgreeOnTheSharesAndAccrual : Script ()
+membersAgreeOnTheSharesAndAccrual = script do
+  forA_ [(5.0, None), (0.0, Some (AccrualSimple with ratePerSecond = 0.000000001))] $ \(shares, accrual) -> do
+    c <- setupClass
+    let registrar = c.usd.registrar
+        custodian = c.cad.custodian
+    now <- getTime
+    submit (actAs [registrar, custodian]) (archiveCmd c.cad.priceCid)
+    priceCid <- submit (actAs [registrar, custodian]) do
+      createCmd (firstPrice "class-cad" registrar custodian [] shares shares accrual now (addRelTime now (hours 1)))
+    let c' = c with cad = (c.cad with priceCid)
+    v <- valued c' rates "nav-1"
+    closed <- closeBoth c'
+    failsWith "the members' prices agree on the shares and accrual" =<< openWith c' closed v
+
+onlyMembersFlowsAreCounted : Script ()
+onlyMembersFlowsAreCounted = script do
+  c <- setupClass
+  now <- getTime
+  _ <- submit c.usd.registrar do
+    createCmd PeriodFlow with
+      vaultId = "other"; vaultRegistrar = c.usd.registrar; periodStart = now; assetsDelta = 10.0; sharesDelta = 10.0
+  v <- valued c rates "nav-1"
+  closed <- closeBoth c
+  failsWith "the flow is a member's" =<< openWith c closed v
+
+-- | The class opens only on its own oracle's recent valuation, pricing every member.
+theValuationIsTheClassOraclesForEveryMember : Script ()
+theValuationIsTheClassOraclesForEveryMember = script do
+  c <- setupClass
+  mallory <- allocateParty "mallory"
+  closed <- closeBoth c
+  failsWith "valuation.oracle" =<< openWith c closed =<< valuation c mallory "class-1" rates (hours 0) "nav-1"
+  failsWith "valuation.classId" =<< openWith c closed =<< valuation c c.oracle "class-2" rates (hours 0) "nav-1"
+  failsWith "the valuation prices every member" =<< openWith c closed =<< valued c [("class-usd", 1.0)] "nav-1"
+  failsWith "the attested price is recent enough" =<< openWith c closed =<< valuation c c.oracle "class-1" rates (days 2) "nav-1"
+  failsWith "period ends in the future" =<< openUntil c (hours 0) closed =<< valued c rates "nav-1"
+
+-- | A valuation past a member's limits opens the class only with every custodian's agreement.
+aClassMovesBeyondItsLimitsOnlyWithTheCustodians : Script ()
+aClassMovesBeyondItsLimitsOnlyWithTheCustodians = script do
+  c <- setupClassLimited lidoLimits
+  _ <- deposit c.usd c.usd.priceCid c.usd.alice 100.0
+  v <- valued c rates "nav-1"
+  closed <- closeBoth c
+  failsWith "the price rises within the vault's limit" =<< openWith c closed v
+  flows <- query @PeriodFlow c.usd.registrar
+  now <- getTime
+  let beyond = exerciseCmd c.classCid ShareClass_OpenBeyondLimits with
+        closedCids = closed; flowCids = map fst flows; valuationCid = v; validUntil = addRelTime now (hours 2)
+  alone <- trySubmit c.usd.registrar beyond
+  case alone of
+    Left _ -> pure ()
+    Right _ -> abort "the registrar moved the class beyond its limits alone"
+  Right [_, cad] <- trySubmit (actAs [c.usd.registrar, c.usd.custodian, c.cad.custodian]) beyond
+  Some price <- queryContractId c.usd.registrar cad
+  price.totalAssets === 125.0
+
+-- | A member pays out only what its own pool holds, however much the class is worth.
+aMemberPaysOnlyFromItsOwnPool : Script ()
+aMemberPaysOnlyFromItsOwnPool = script do
+  c0 <- setupClass
+  _ <- deposit c0.usd c0.usd.priceCid c0.usd.alice 100.0
+  c <- roll c0 "nav-1"
+  _ <- fundAccount c.cad (basicAccount c.cad.custodian) c.cad.underlying 50.0
+  (withdrawMax, redeemMax) <- maxExits c.cad c.cad.priceCid
+  (withdrawMax, redeemMax) === (50.0, 40.0)
+
+-- | The registrar runs the class, so it cannot also value it.
+registrarCannotValueItsOwnClass : Script ()
+registrarCannotValueItsOwnClass = script do
+  c <- setupClass
+  let registrar = c.usd.registrar
+  failsWith "Template precondition violated" =<< trySubmit (actAs [registrar, c.usd.custodian, c.cad.custodian]) do
+    createCmd ShareClass with
+      classId = "class-1"; vaultRegistrar = registrar; custodianOwners = [c.usd.custodian, c.cad.custodian]
+      members = ["class-usd", "class-cad"]; oracle = registrar; maxAge = days 1
+
+-- | A queued vault opens its periods by itself, so it cannot be in a share class.
+queuedVaultsAreNotInAClass : Script ()
+queuedVaultsAreNotInAClass = script do
+  qd <- QD.setup
+  Some d <- queryContractId qd.registrar qd.vaultCid
+  let depositVault pricing = createCmd d with vaultId = "class-q"; shareInstrument = (d.shareInstrument with id = "class-q"); pricing
+  _ <- submit (actAs [qd.registrar, qd.custodian]) (depositVault PoolPricing)
+  failsWith "Template precondition violated" =<<
+    trySubmit (actAs [qd.registrar, qd.custodian]) (depositVault (ClassPricing with classId = "class-q"))
+  qr <- QR.setup
+  Some r <- queryContractId qr.registrar qr.vaultCid
+  let redeemVault pricing = createCmd r with vaultId = "class-q"; shareInstrument = (r.shareInstrument with id = "class-q"); pricing
+  _ <- submit (actAs [qr.registrar, qr.custodian]) (redeemVault PoolPricing)
+  failsWith "Template precondition violated" =<<
+    trySubmit (actAs [qr.registrar, qr.custodian]) (redeemVault (ClassPricing with classId = "class-q"))

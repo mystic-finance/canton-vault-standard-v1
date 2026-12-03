@@ -65,7 +65,7 @@ template ReferenceQueuedRedeemVault
         && redeemFeeBps >= 0 && redeemFeeBps <= 10000
         && executors /= []
         && validPriceLimits priceLimits
-        && validPricing vaultRegistrar pricing
+        && validQueuedPricing vaultRegistrar pricing
 
     -- Pricing, deposits and the period accounting are the instant vault's.
     interface instance Vault for ReferenceQueuedRedeemVault where
@@ -613,7 +613,7 @@ data Fill = Fill with
 fillFraction : ReferenceQueuedRedeemVault -> ReferencePrice -> Int -> Update Decimal
 fillFraction v current requestEpoch = case v.pricing of
   PoolPricing -> pure 1.0
-  OraclePricing {} -> case lookup requestEpoch current.allotments of
+  _ -> case lookup requestEpoch current.allotments of
     Some fraction -> pure fraction
     None -> fail ("no allotment this period for requests of period " <> show requestEpoch)
 
@@ -621,7 +621,7 @@ fillFraction v current requestEpoch = case v.pricing of
 validAllotments : Pricing -> Int -> [(Int, Decimal)] -> Bool
 validAllotments pricing epoch allotments = case pricing of
   PoolPricing -> null allotments
-  OraclePricing {} -> unique (map fst allotments)
+  _ -> unique (map fst allotments)
     && all (\(e, fraction) -> e < epoch && fraction > 0.0 && fraction <= 1.0) allotments
 
 -- | The holdings of the instrument the first allocation's authorizer received in a settlement.
