@@ -34,6 +34,7 @@ APIs and `daml-script`. It knows nothing about any particular implementation.
 | `queuedDirectionsHaveNoInstantPath` | A queued direction's previews fail, its maxes are zero and its instant actions fail. |
 | `requestsPublishTheirTerms` | A request publishes allocation requests under the vault's executors, committed until its `requestedBefore` plus the window; the async view says when requests are priced, when their fee is fixed and how they share a shortfall. |
 | `requestTimesAreChecked` | A request is refused if its `requestedAt` is after the ledger time, if it is made at or after its `requestedBefore`, or if its deadline is past the window or not after its `requestedBefore`; an earlier deadline it chooses is the one its allocations carry. |
+| `requestsBelowTheMinimumAreRefused` | A vault deployed with a minimum request states it under `canton-vault/min-request`, refuses a request one unit below it and accepts one of exactly that size. |
 | `requestsAreFundedBeforeTheirRequestedBefore` | A request's funding is refused at its `requestedBefore`, and accepted before it. |
 | `requestsAreEndedByTheirParties` | The requester and the receiver can decline and the executors can withdraw, each reported with its close reason. |
 | `requestsAreFilled` | A funded request is pending until filled, and the receiver is paid. |
@@ -54,8 +55,8 @@ Implement a `Harness` (in `Canton.Vault.Testing.V1.Harness`). It is the part
 of driving a vault that the standard leaves to you:
 
 - `deploy` creates a fresh vault for a `VaultConfig` (fees, an optional
-  deposit cap and an optional accrual), or returns `None` if you don't offer
-  that configuration.
+  deposit cap, an optional accrual and an optional minimum request), or
+  returns `None` if you don't offer that configuration.
 - The `Deployment` it returns says who can read the vault on-ledger, finds the
   vault and its current price as they stand, funds a party with the underlying,
   and serves the choice context and disclosures your endpoint would serve for

@@ -6,6 +6,7 @@ import DA.Assert ((===))
 import DA.Foldable (forA_)
 import DA.List (dedup, head)
 import DA.Optional (isSome)
+import DA.Text (parseDecimal)
 import DA.TextMap qualified as TextMap
 import DA.Time (addRelTime, microseconds, seconds)
 import Daml.Script
@@ -21,16 +22,20 @@ import Canton.Vault.Testing.V1.Read
 
 -- | Runs the body for each queued direction of a new plain vault: `True` for deposits, `False` for redemptions.
 eachQueuedDirection : Harness -> (Deployment -> Queue -> Bool -> Script ()) -> Script ()
-eachQueuedDirection h body = do
-  found <- h.deploy plainConfig
+eachQueuedDirection = eachQueuedDirectionOf plainConfig
+
+-- | Runs the body for each direction the vault, deployed with the configuration, queues, on a fresh vault each.
+eachQueuedDirectionOf : VaultConfig -> Harness -> (Deployment -> Queue -> Bool -> Script ()) -> Script ()
+eachQueuedDirectionOf config h body = do
+  found <- h.deploy config
   case found of
-    None -> skip (h.name <> " offers no plain vault")
+    None -> skip (h.name <> " offers no vault configured as " <> show config)
     Some d -> case d.queue of
       None -> skip (h.name <> " queues neither direction")
       Some q -> do
         when q.deposits (body d q True)
         when q.redemptions do
-          fresh <- h.deploy plainConfig
+          fresh <- h.deploy config
           forA_ fresh $ \d' -> forA_ d'.queue $ \q' -> body d' q' False
 
 -- | A request in the direction, from Alice's basic account to the receiver's, at a wallet's times.
@@ -118,6 +123,16 @@ requestTimesAreChecked h = eachQueuedDirection h $ \d _ deposits -> do
   r <- succeeded "a request with an earlier deadline" =<< attempt "chosen" (base with deadline = Some chosen)
   forA_ r.allocationRequests $ \(_, ar) -> forA_ ar.allocations $ \spec ->
     assertMsg ("committed until " <> show chosen <> ", not " <> show spec.settlementDeadline) (spec.settlementDeadline == Some chosen)
+
+-- | A vault declaring a minimum request refuses a smaller one and accepts one of exactly that size.
+requestsBelowTheMinimumAreRefused : Harness -> Script ()
+requestsBelowTheMinimumAreRefused h = eachQueuedDirectionOf (plainConfig with minRequest = Some 10.0) h $ \d _ deposits -> do
+  alice <- allocateParty "alice"
+  provide d deposits alice 50.0
+  async <- asyncViewOf d deposits
+  (parseDecimal =<< TextMap.lookup minRequestKey async.meta.values) === Some 10.0
+  refused "a request below the minimum" =<< requestIn d deposits alice alice "below" (10.0 - ulp) None
+  () <$ (succeeded "a request of the minimum" =<< requestIn d deposits alice alice "minimum" 10.0 None)
 
 -- | A vault refuses a request's funding at or after its `requestedBefore`, so no one funds a request knowing its price.
 requestsAreFundedBeforeTheirRequestedBefore : Harness -> Script ()

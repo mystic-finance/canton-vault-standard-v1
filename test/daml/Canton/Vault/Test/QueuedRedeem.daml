@@ -63,7 +63,11 @@ holdingOf owner admin instrumentId amount = submit (actAs [owner, admin]) do
 
 -- | A vault holding 100 USD in two pool holdings, 60 and 40, with Alice holding all 100 shares.
 setupWithFee : Int -> Script Env
-setupWithFee redeemFeeBps = do
+setupWithFee redeemFeeBps = setupFull redeemFeeBps None
+
+-- | The vault, refusing redemption requests below the minimum given.
+setupFull : Int -> Optional Decimal -> Script Env
+setupFull redeemFeeBps minRequest = do
   usd <- setupTokenRegistry "usdAdmin"
   shares <- setupTokenRegistry "registrar"
   let registrar = shares.admin
@@ -85,6 +89,7 @@ setupWithFee redeemFeeBps = do
       executors = [venue]
       settlementDeadlineWindow = window
       paused = False
+      minRequest
       underlyingTransferFactory = toInterfaceContractId usd.rulesCid
       underlyingFactories = factoriesOf usd
       shareFactories = factoriesOf shares

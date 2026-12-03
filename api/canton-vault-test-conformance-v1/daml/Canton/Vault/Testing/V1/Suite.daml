@@ -35,6 +35,7 @@ properties =
   , ("queuedDirectionsHaveNoInstantPath", queuedDirectionsHaveNoInstantPath)
   , ("requestsPublishTheirTerms", requestsPublishTheirTerms)
   , ("requestTimesAreChecked", requestTimesAreChecked)
+  , ("requestsBelowTheMinimumAreRefused", requestsBelowTheMinimumAreRefused)
   , ("requestsAreFundedBeforeTheirRequestedBefore", requestsAreFundedBeforeTheirRequestedBefore)
   , ("requestsAreEndedByTheirParties", requestsAreEndedByTheirParties)
   , ("requestsAreFilled", requestsAreFilled)

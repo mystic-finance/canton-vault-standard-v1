@@ -43,6 +43,8 @@ template ReferenceQueuedDepositVault
       -- ^ The least time a request's allocations must be committed for.
     paused : Bool
       -- ^ Whether requests and fulfilments are refused; redemptions still run.
+    minRequest : Optional Decimal
+      -- ^ The smallest deposit request the vault takes, if any.
     underlyingTransferFactory : ContractId V2.TransferFactory
       -- ^ The underlying registry's transfer factory, the only one redemptions pay out through.
     underlyingFactories : Factories
@@ -93,7 +95,7 @@ template ReferenceQueuedDepositVault
       view = AsyncView with
         executors
         settlementDeadlineWindow
-        meta = requestPolicies "discretionary"
+        meta = requestPolicies "discretionary" minRequest
 
       pendingDepositRequest requestId account extraArgs = do
         requestCids : [ContractId QueuedDepositRequest] <- dedup <$> getContractIds depositRequestsKey extraArgs.context
@@ -117,6 +119,7 @@ template ReferenceQueuedDepositVault
         deadline <- requestDeadline settlementDeadlineWindow arg.requestedAt arg.requestedBefore arg.deadline
         require "vault is not paused" (not paused)
         require "the deposit is positive" (arg.assets > 0.0)
+        forA_ minRequest $ \m -> require "the deposit is at least the vault's minimum request" (arg.assets >= m)
         requireRegular "sender" arg.sender
         requireRegular "receiver" arg.receiver
         requireActing "sender" arg.sender arg.actors

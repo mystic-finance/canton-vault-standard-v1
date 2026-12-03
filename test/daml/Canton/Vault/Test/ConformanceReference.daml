@@ -5,7 +5,7 @@ module Canton.Vault.Test.ConformanceReference where
 import DA.Action (void, when)
 import DA.Foldable (forA_, maximum)
 import DA.List (dedup, head, sort, (!!))
-import DA.Optional (fromSome)
+import DA.Optional (fromSome, isSome)
 import DA.TextMap qualified as TextMap
 import DA.Time (RelTime, addRelTime, seconds)
 import Daml.Script
@@ -42,7 +42,7 @@ referenceInstant : Harness
 referenceInstant = Harness with
   name = "the reference instant vault"
   deploy = \config ->
-    if config.depositFeeBps /= config.mintFeeBps || config.withdrawFeeBps /= config.redeemFeeBps then pure None
+    if config.depositFeeBps /= config.mintFeeBps || config.withdrawFeeBps /= config.redeemFeeBps || isSome config.minRequest then pure None
     else Some . instantDeployment <$> setupVaultFees config.depositFeeBps config.redeemFeeBps config.accrual config.depositCap
 
 currentReference : Fixture -> Script (ContractId ReferenceVault)
@@ -205,7 +205,8 @@ tokenEntry usd shares underlying vds account = do
 referenceQueuedDeposit : Harness
 referenceQueuedDeposit = Harness with
   name = "the reference queued-deposit vault"
-  deploy = \config -> if config /= plainConfig then pure None else Some . queuedDepositDeployment <$> QD.setup
+  deploy = \config -> if (config with minRequest = None) /= plainConfig then pure None
+    else Some . queuedDepositDeployment <$> QD.setupMin config.minRequest
 
 queuedDepositDeployment : QD.Env -> Deployment
 queuedDepositDeployment env = Deployment with
@@ -261,7 +262,8 @@ queuedDepositDeployment env = Deployment with
 referenceQueuedRedeem : Harness
 referenceQueuedRedeem = Harness with
   name = "the reference queued-redemption vault"
-  deploy = \config -> if config /= plainConfig then pure None else Some . queuedRedeemDeployment <$> QR.setup
+  deploy = \config -> if (config with minRequest = None) /= plainConfig then pure None
+    else Some . queuedRedeemDeployment <$> QR.setupFull 0 config.minRequest
 
 queuedRedeemDeployment : QR.Env -> Deployment
 queuedRedeemDeployment env = Deployment with

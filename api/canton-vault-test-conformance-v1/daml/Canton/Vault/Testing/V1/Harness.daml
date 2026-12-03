@@ -25,11 +25,13 @@ data VaultConfig = VaultConfig with
       -- ^ The most one deposit may bring in, or `None` for no limit.
     accrual : Optional Accrual
       -- ^ The accrual the vault's rate carries, or `None` for a fixed price.
+    minRequest : Optional Decimal
+      -- ^ The smallest request each queued direction takes, or `None` for no minimum.
   deriving (Eq, Show)
 
--- | No fees, no limit and no accrual.
+-- | No fees, no limits and no accrual.
 plainConfig : VaultConfig
-plainConfig = VaultConfig with depositFeeBps = 0; mintFeeBps = 0; withdrawFeeBps = 0; redeemFeeBps = 0; depositCap = None; accrual = None
+plainConfig = VaultConfig with depositFeeBps = 0; mintFeeBps = 0; withdrawFeeBps = 0; redeemFeeBps = 0; depositCap = None; accrual = None; minRequest = None
 
 -- | A choice's context and the contracts to disclose with it, as the vault's
 -- endpoint would serve them.

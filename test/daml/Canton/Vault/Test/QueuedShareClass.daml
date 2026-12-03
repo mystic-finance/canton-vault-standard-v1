@@ -47,7 +47,7 @@ setupQueuedClass = do
       vaultId = "class-usd"; vaultRegistrar = registrar; custodian = basicAccount usdCustodian
       underlyingInstrument = V2.InstrumentId with admin = usd.admin; id = "USD"
       shareInstrument = classShares; depositFeeBps = 0; redeemFeeBps = 0; executors = [venue]
-      settlementDeadlineWindow = QD.window; paused = False
+      settlementDeadlineWindow = QD.window; paused = False; minRequest = None
       underlyingTransferFactory = toInterfaceContractId usd.rulesCid
       underlyingFactories = QD.factoriesOf usd; shareFactories = QD.factoriesOf shares
       pricing; priceLimits = generousLimits
@@ -58,7 +58,7 @@ setupQueuedClass = do
       vaultId = "class-cad"; vaultRegistrar = registrar; custodian = basicAccount cadCustodian
       underlyingInstrument = V2.InstrumentId with admin = cad.admin; id = "USD"
       shareInstrument = classShares; depositFeeBps = 0; redeemFeeBps = 0; depositCap = None; executors = [venue]
-      settlementDeadlineWindow = QR.window; paused = False
+      settlementDeadlineWindow = QR.window; paused = False; minRequest = None
       underlyingTransferFactory = toInterfaceContractId cad.rulesCid
       underlyingFactories = QR.factoriesOf cad; shareFactories = QR.factoriesOf shares
       pricing; priceLimits = generousLimits; fillOrder = "discretionary"

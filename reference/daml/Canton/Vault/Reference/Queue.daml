@@ -7,7 +7,7 @@ import DA.Optional (fromOptional, isSome)
 import DA.TextMap qualified as TextMap
 import DA.Time (RelTime, addRelTime, isLedgerTimeGE, isLedgerTimeLT)
 
-import Canton.Api.Vault.V1 (fillOrderKey, requestFeeKey, requestPricingKey)
+import Canton.Api.Vault.V1 (fillOrderKey, minRequestKey, requestFeeKey, requestPricingKey)
 import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Reference.Log
 import Canton.Vault.Reference.V1 (ReferencePrice(..))
@@ -49,11 +49,13 @@ requestLegId requester label leg =
 redemptionAccount : Party -> V2.Account
 redemptionAccount registrar = V2.Account with owner = Some registrar; provider = None; id = "redemptions"
 
--- | How the queued vaults treat requests: priced once their period has closed, charged the fee at the fill, and
--- sharing a shortfall in the fill order given.
-requestPolicies : Text -> Metadata
-requestPolicies fillOrder = Metadata with
-  values = TextMap.fromList [(requestPricingKey, "period-close"), (requestFeeKey, "fill"), (fillOrderKey, fillOrder)]
+-- | How the queued vaults treat requests: priced once their period has closed, charged the fee at the fill, sharing a
+-- shortfall in the fill order given, and refused below the minimum, if any.
+requestPolicies : Text -> Optional Decimal -> Metadata
+requestPolicies fillOrder minRequest = Metadata with
+  values = TextMap.fromList $
+    [(requestPricingKey, "period-close"), (requestFeeKey, "fill"), (fillOrderKey, fillOrder)]
+      <> [(minRequestKey, show m) | Some m <- [minRequest]]
 
 data Factories = Factories with
     allocationFactory : ContractId V2.AllocationFactory

@@ -209,8 +209,9 @@ data AsyncView = AsyncView with
       -- settle or cancel it; after it, the requester can withdraw it.
     meta : Metadata
       -- ^ The vault's request pricing, request fee and fill order, under
-      -- `requestPricingKey`, `requestFeeKey` and `fillOrderKey`, and any
-      -- extensions specific to the vault.
+      -- `requestPricingKey`, `requestFeeKey` and `fillOrderKey`, its minimum
+      -- request under `minRequestKey`, and any extensions specific to the
+      -- vault.
   deriving (Show, Eq, Serializable)
 
 -- | The `AsyncView` metadata key saying when a request's rate is struck. Free
@@ -237,6 +238,13 @@ requestFeeKey = "canton-vault/request-fee"
 -- that sets `"oldest-first"` or `"pro-rata"` MUST fill that way.
 fillOrderKey : Text
 fillOrderKey = "canton-vault/fill-order"
+
+-- | The `AsyncView` metadata key giving the smallest request a vault accepts,
+-- as a decimal such as `"10.0"`: the assets of a deposit request, or the
+-- shares of a redemption request. A vault that refuses requests below a size
+-- MUST set it to that size, and MUST refuse a smaller request.
+minRequestKey : Text
+minRequestKey = "canton-vault/min-request"
 
 --
 -- Vault

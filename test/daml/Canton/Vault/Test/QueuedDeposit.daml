@@ -52,7 +52,11 @@ factoriesOf r = Q.Factories with
   settlementFactory = toInterfaceContractId r.rulesCid
 
 setup : Script Env
-setup = do
+setup = setupMin None
+
+-- | The vault, refusing deposit requests below the minimum given.
+setupMin : Optional Decimal -> Script Env
+setupMin minRequest = do
   usd <- setupTokenRegistry "usdAdmin"
   shares <- setupTokenRegistry "registrar"
   let registrar = shares.admin
@@ -73,6 +77,7 @@ setup = do
       executors = [venue]
       settlementDeadlineWindow = window
       paused = False
+      minRequest
       underlyingTransferFactory = toInterfaceContractId usd.rulesCid
       underlyingFactories = factoriesOf usd
       shareFactories = factoriesOf shares

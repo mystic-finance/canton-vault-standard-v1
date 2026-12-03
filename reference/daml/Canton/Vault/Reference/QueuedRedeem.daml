@@ -45,6 +45,8 @@ template ReferenceQueuedRedeemVault
       -- ^ The least time a request's allocations must be committed for.
     paused : Bool
       -- ^ Whether deposits and mints are refused; redemptions still run.
+    minRequest : Optional Decimal
+      -- ^ The smallest redemption request the vault takes, in shares, if any.
     underlyingTransferFactory : ContractId V2.TransferFactory
       -- ^ The underlying registry's transfer factory, the only one deposits pay in through.
     underlyingFactories : Factories
@@ -97,7 +99,7 @@ template ReferenceQueuedRedeemVault
       view = AsyncView with
         executors
         settlementDeadlineWindow
-        meta = requestPolicies fillOrder
+        meta = requestPolicies fillOrder minRequest
 
       pendingRedeemRequest requestId account extraArgs = do
         requestCids : [ContractId QueuedRedeemRequest] <- dedup <$> getContractIds redeemRequestsKey extraArgs.context
@@ -120,6 +122,7 @@ template ReferenceQueuedRedeemVault
           requestedAt = arg.requestedAt; requestedBefore = arg.requestedBefore; deadline = arg.deadline; actors = arg.actors; extraArgs = arg.extraArgs) do
         deadline <- requestDeadline settlementDeadlineWindow arg.requestedAt arg.requestedBefore arg.deadline
         require "the redemption is positive" (arg.shares > 0.0)
+        forA_ minRequest $ \m -> require "the redemption is at least the vault's minimum request" (arg.shares >= m)
         requireRegular "owner" arg.owner
         requireRegular "receiver" arg.receiver
         requireActing "owner" arg.owner arg.actors
