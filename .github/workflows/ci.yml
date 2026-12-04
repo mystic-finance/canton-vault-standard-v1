@@ -6,7 +6,7 @@ on:
   pull_request:
 
 env:
-  SDK_VERSION: "3.5.2"
+  DPM_SDK_VERSION: "3.5.2"
 
 jobs:
   build-and-test:
@@ -20,19 +20,26 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Cache dpm SDK
+      - name: Cache dpm SDK and Splice DARs
         uses: actions/cache@v4
         with:
           path: ~/.dpm/cache
-          key: dpm-${{ runner.os }}-${{ env.SDK_VERSION }}
+          key: dpm-${{ runner.os }}-${{ env.DPM_SDK_VERSION }}-${{ hashFiles('**/daml.yaml') }}
 
-      - name: Install dpm
+      - name: Install standalone dpm
+        working-directory: ${{ runner.temp }}
         run: |
-          curl -sSL https://get.digitalasset.com/install/install.sh | sh
-          echo "$HOME/.dpm/bin" >> "$GITHUB_PATH"
+          mkdir -p gitlinks-cli
+          cd gitlinks-cli
+          curl -fsSL --retry 3 -o dpm.tar.gz https://github.com/digital-asset/dpm/releases/download/1.1.3/dpm-1.1.3-linux-amd64.tar.gz
+          echo "a0fee4ca05ad239d30fba2636b8857554f8046e0840a7d9369f547d9eb1a937c  dpm.tar.gz" | sha256sum -c -
+          tar -xzf dpm.tar.gz
+          echo "$PWD" >> "$GITHUB_PATH"
 
-      - name: Install SDK
-        run: dpm install "$SDK_VERSION"
+      - name: Install SDK and Splice DARs
+        run: |
+          dpm install "$DPM_SDK_VERSION"
+          dpm install package
 
       - name: Build all packages
         run: dpm build --all
