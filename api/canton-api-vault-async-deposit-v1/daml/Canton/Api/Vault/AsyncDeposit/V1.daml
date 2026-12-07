@@ -74,7 +74,8 @@ interface VaultAsyncDeposit requires Vault where
       deadline : Optional Time
         -- ^ The requester's deadline, or `None` for `requestedBefore` plus the
         -- vault's `settlementDeadlineWindow`. Implementations MUST fail one
-        -- later than that, or not after `requestedBefore`.
+        -- later than that, or not after `requestedBefore`, and any deadline if
+        -- the vault's `requestDeadlineKey` is `"vault"`.
       actors : [Party]
         -- ^ The parties executing the request.
         --

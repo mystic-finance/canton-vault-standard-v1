@@ -27,11 +27,17 @@ data VaultConfig = VaultConfig with
       -- ^ The accrual the vault's rate carries, or `None` for a fixed price.
     minRequest : Optional Decimal
       -- ^ The smallest request each queued direction takes, or `None` for no minimum.
+    feeByRule : Bool
+      -- ^ Whether each queued direction's fills charge a fee set by rule, at most the one shown at the request.
+    vaultSetsDeadline : Bool
+      -- ^ Whether each queued direction refuses a deadline the requester sets.
   deriving (Eq, Show)
 
 -- | No fees, no limits and no accrual.
 plainConfig : VaultConfig
-plainConfig = VaultConfig with depositFeeBps = 0; mintFeeBps = 0; withdrawFeeBps = 0; redeemFeeBps = 0; depositCap = None; accrual = None; minRequest = None
+plainConfig = VaultConfig with
+  depositFeeBps = 0; mintFeeBps = 0; withdrawFeeBps = 0; redeemFeeBps = 0; depositCap = None; accrual = None; minRequest = None
+  feeByRule = False; vaultSetsDeadline = False
 
 -- | A choice's context and the contracts to disclose with it, as the vault's
 -- endpoint would serve them.

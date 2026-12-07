@@ -47,6 +47,8 @@ template ReferenceQueuedRedeemVault
       -- ^ Whether deposits and mints are refused; redemptions still run.
     minRequest : Optional Decimal
       -- ^ The smallest redemption request the vault takes, in shares, if any.
+    terms : RequestTerms
+      -- ^ How the vault fixes its requests' fees and deadlines.
     underlyingTransferFactory : ContractId V2.TransferFactory
       -- ^ The underlying registry's transfer factory, the only one deposits pay in through.
     underlyingFactories : Factories
@@ -99,7 +101,7 @@ template ReferenceQueuedRedeemVault
       view = AsyncView with
         executors
         settlementDeadlineWindow
-        meta = requestPolicies fillOrder minRequest
+        meta = requestPolicies terms fillOrder minRequest
 
       pendingRedeemRequest requestId account extraArgs = do
         requestCids : [ContractId QueuedRedeemRequest] <- dedup <$> getContractIds redeemRequestsKey extraArgs.context
@@ -120,7 +122,7 @@ template ReferenceQueuedRedeemVault
         (\auth -> snd <$> exercise auth VaultDelegateAuth_RequestRedeem with
           vaultCid = self; label = arg.label; shares = arg.shares; from = arg.owner; receiver = arg.receiver; minAssetsOut = arg.minAssetsOut
           requestedAt = arg.requestedAt; requestedBefore = arg.requestedBefore; deadline = arg.deadline; actors = arg.actors; extraArgs = arg.extraArgs) do
-        deadline <- requestDeadline settlementDeadlineWindow arg.requestedAt arg.requestedBefore arg.deadline
+        deadline <- requestDeadline terms settlementDeadlineWindow arg.requestedAt arg.requestedBefore arg.deadline
         require "the redemption is positive" (arg.shares > 0.0)
         forA_ minRequest $ \m -> require "the redemption is at least the vault's minimum request" (arg.shares >= m)
         requireRegular "owner" arg.owner
@@ -164,6 +166,7 @@ template ReferenceQueuedRedeemVault
             meta = emptyMetadata
           requestedAt = arg.requestedAt
           fundBy = arg.requestedBefore
+          feeCapBps = redeemFeeBps
         pure Vault_RequestRedeemResult with requestId = queuedRequestId; meta = emptyMetadata
 
     nonconsuming choice ReferenceQueuedRedeemVault_Bind : ContractId QueuedRedeemRequest
@@ -203,6 +206,7 @@ template ReferenceQueuedRedeemVault
           requestedBefore = r.fundBy
           minAssetsOut = r.minOut
           filledIn = None
+          feeCapBps = r.feeCapBps
 
     nonconsuming choice ReferenceQueuedRedeemVault_Fulfil : ()
       -- ^ Fill requests in one transaction; one that fails fails them all. Each fills its allotment at the price struck
@@ -221,6 +225,8 @@ template ReferenceQueuedRedeemVault
           -- ^ The custodian's holdings to pay from; only those the payout needs are used.
         heldHoldingCids : [ContractId V2.Holding]
           -- ^ The redemption account's holdings, for requests filled in part before; only those needed are used.
+        feeBps : Optional Int
+          -- ^ The batch's fee in basis points for a vault that charges by rule; `None` for one charging its view's.
         underlyingExtraArgs : ExtraArgs
           -- ^ The underlying registry's context for allocating and settling.
         shareExtraArgs : ExtraArgs
@@ -262,7 +268,8 @@ template ReferenceQueuedRedeemVault
               (currentTotals, current.allotments) prices
             let atStruck = sharesToAssets struckShares struckAssets filled
             pure (if atStruck <= now then (atStruck, (struckShares, struckAssets)) else (now, currentTotals))
-          let assets = deductFeeBps redeemFeeBps paid
+          chargedBps <- fillFeeBps terms redeemFeeBps feeBps r.feeCapBps
+          let assets = deductFeeBps chargedBps paid
           case r.minAssetsOut of
             Some limit | assets < mulDivUp limit filled r.shares -> fail (vaultSlippageExceeded <> ": request " <> r.label)
             _ -> pure ()
@@ -502,6 +509,8 @@ template QueuedRedeemRequest
       -- ^ The least underlying the receiver accepts; fulfilment below it fails.
     filledIn : Optional Int
       -- ^ The period the request was last filled in part, after which the redemption account holds the rest.
+    feeCapBps : Int
+      -- ^ The fee the view showed when the request was made, the most a fill by rule charges.
   where
     signatory vaultRegistrar
     observer owner, receiver, executors

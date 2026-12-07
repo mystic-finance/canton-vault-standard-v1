@@ -45,6 +45,8 @@ template ReferenceQueuedDepositVault
       -- ^ Whether requests and fulfilments are refused; redemptions still run.
     minRequest : Optional Decimal
       -- ^ The smallest deposit request the vault takes, if any.
+    terms : RequestTerms
+      -- ^ How the vault fixes its requests' fees and deadlines.
     underlyingTransferFactory : ContractId V2.TransferFactory
       -- ^ The underlying registry's transfer factory, the only one redemptions pay out through.
     underlyingFactories : Factories
@@ -95,7 +97,7 @@ template ReferenceQueuedDepositVault
       view = AsyncView with
         executors
         settlementDeadlineWindow
-        meta = requestPolicies "discretionary" minRequest
+        meta = requestPolicies terms "discretionary" minRequest
 
       pendingDepositRequest requestId account extraArgs = do
         requestCids : [ContractId QueuedDepositRequest] <- dedup <$> getContractIds depositRequestsKey extraArgs.context
@@ -116,7 +118,7 @@ template ReferenceQueuedDepositVault
         (\auth -> snd <$> exercise auth VaultDelegateAuth_RequestDeposit with
           vaultCid = self; label = arg.label; assets = arg.assets; sender = arg.sender; receiver = arg.receiver; minSharesOut = arg.minSharesOut
           requestedAt = arg.requestedAt; requestedBefore = arg.requestedBefore; deadline = arg.deadline; actors = arg.actors; extraArgs = arg.extraArgs) do
-        deadline <- requestDeadline settlementDeadlineWindow arg.requestedAt arg.requestedBefore arg.deadline
+        deadline <- requestDeadline terms settlementDeadlineWindow arg.requestedAt arg.requestedBefore arg.deadline
         require "vault is not paused" (not paused)
         require "the deposit is positive" (arg.assets > 0.0)
         forA_ minRequest $ \m -> require "the deposit is at least the vault's minimum request" (arg.assets >= m)
@@ -160,6 +162,7 @@ template ReferenceQueuedDepositVault
             meta = emptyMetadata
           requestedAt = arg.requestedAt
           fundBy = arg.requestedBefore
+          feeCapBps = depositFeeBps
         pure Vault_RequestDepositResult with requestId = queuedRequestId; meta = emptyMetadata
 
     nonconsuming choice ReferenceQueuedDepositVault_Bind : ContractId QueuedDepositRequest
@@ -198,6 +201,7 @@ template ReferenceQueuedDepositVault
           expiresAt
           requestedBefore = r.fundBy
           minSharesOut = r.minOut
+          feeCapBps = r.feeCapBps
 
     nonconsuming choice ReferenceQueuedDepositVault_Fulfil : ()
       -- ^ Fulfil requests in one transaction; one that fails fails them all. Each fills at the first price struck at
@@ -212,6 +216,8 @@ template ReferenceQueuedDepositVault
           -- settles as its own batch on each registry.
         priceCids : [ContractId PeriodPrice]
           -- ^ The prices struck in periods before the current one, for requests filled late.
+        feeBps : Optional Int
+          -- ^ The batch's fee in basis points for a vault that charges by rule; `None` for one charging its view's.
         underlyingExtraArgs : ExtraArgs
           -- ^ The underlying registry's context for allocating and settling.
         shareExtraArgs : ExtraArgs
@@ -241,7 +247,8 @@ template ReferenceQueuedDepositVault
           receiving <- view <$> fetch r.shareAllocation
           priced <- pricedEpoch r.requestedBefore (priceOpening current :: map openingOf prices)
           (struckShares, struckAssets) <- struckFor (priced - 1) current.epoch (current.totalShares, current.totalAssets) prices
-          let net = deductFeeBps depositFeeBps r.assets
+          chargedBps <- fillFeeBps terms depositFeeBps feeBps r.feeCapBps
+          let net = deductFeeBps chargedBps r.assets
               atStruck = assetsToShares struckShares struckAssets net
               atCurrent = assetsToShares current.totalShares current.totalAssets net
               (shares, (pricedShares, pricedAssets)) = if atStruck <= atCurrent
@@ -432,6 +439,8 @@ template QueuedDepositRequest
       -- ^ The time the request was made and funded by, which its price is struck after.
     minSharesOut : Optional Decimal
       -- ^ The fewest shares the requester accepts; fulfilment below it fails.
+    feeCapBps : Int
+      -- ^ The fee the view showed when the request was made, the most a fill by rule charges.
   where
     signatory vaultRegistrar
     observer requester, receiver, executors

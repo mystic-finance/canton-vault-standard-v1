@@ -17,7 +17,7 @@ import Canton.Api.Vault.V1
 import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Testing.V1.Flow
 import Canton.Vault.Testing.V1.Harness
-import Canton.Vault.Testing.V1.Quote (down, ulp)
+import Canton.Vault.Testing.V1.Quote (down, ulp, up)
 import Canton.Vault.Testing.V1.Read
 
 -- | Runs the body for each queued direction of a new plain vault: `True` for deposits, `False` for redemptions.
@@ -94,6 +94,7 @@ requestsPublishTheirTerms h = eachQueuedDirection h $ \d _ deposits -> do
   assertMsg "the async view says when requests are priced" (TextMap.member requestPricingKey async.meta.values)
   assertMsg "the async view says when a request's fee is fixed" (TextMap.member requestFeeKey async.meta.values)
   assertMsg "the async view says how requests share a shortfall" (TextMap.member fillOrderKey async.meta.values)
+  assertMsg "the async view says whose deadline a request takes" (TextMap.member requestDeadlineKey async.meta.values)
   r <- succeeded "a request" =<< requestInAt d deposits times alice alice "terms" 50.0 None
   assertMsg "the request publishes an allocation request" (r.allocationRequests /= [])
   let deadline = addRelTime times.requestedBefore async.settlementDeadlineWindow
@@ -105,7 +106,7 @@ requestsPublishTheirTerms h = eachQueuedDirection h $ \d _ deposits -> do
 
 -- | A request is refused if its `requestedAt` is after the ledger time, if it is made at or after its
 -- `requestedBefore`, or if its deadline is past the vault's window or not after its `requestedBefore`; an earlier
--- deadline it chooses is the one its allocations are committed until.
+-- deadline it chooses is the one its allocations are committed until, unless the vault sets every deadline.
 requestTimesAreChecked : Harness -> Script ()
 requestTimesAreChecked h = eachQueuedDirection h $ \d _ deposits -> do
   alice <- allocateParty "alice"
@@ -120,9 +121,53 @@ requestTimesAreChecked h = eachQueuedDirection h $ \d _ deposits -> do
   refused "a deadline past the vault's window" =<< attempt "long" (base with deadline = Some (addRelTime latest (microseconds 1)))
   refused "a deadline not after the requestedBefore" =<< attempt "short" (base with deadline = Some base.requestedBefore)
   let chosen = addRelTime base.requestedBefore (microseconds 1)
-  r <- succeeded "a request with an earlier deadline" =<< attempt "chosen" (base with deadline = Some chosen)
+  if TextMap.lookup requestDeadlineKey async.meta.values == Some "vault"
+    then refused "a requester's deadline at a vault that sets them" =<< attempt "chosen" (base with deadline = Some chosen)
+    else do
+      r <- succeeded "a request with an earlier deadline" =<< attempt "chosen" (base with deadline = Some chosen)
+      forA_ r.allocationRequests $ \(_, ar) -> forA_ ar.allocations $ \spec ->
+        assertMsg ("committed until " <> show chosen <> ", not " <> show spec.settlementDeadline) (spec.settlementDeadline == Some chosen)
+
+-- | A vault that sets every request's deadline says so, refuses any deadline a requester sets, even its own, and
+-- commits a request's allocations until its `requestedBefore` plus the window.
+vaultSetDeadlinesRefuseTheRequesters : Harness -> Script ()
+vaultSetDeadlinesRefuseTheRequesters h = eachQueuedDirectionOf (plainConfig with vaultSetsDeadline = True) h $ \d _ deposits -> do
+  alice <- allocateParty "alice"
+  provide d deposits alice 50.0
+  async <- asyncViewOf d deposits
+  TextMap.lookup requestDeadlineKey async.meta.values === Some "vault"
+  base <- walletTimes d
+  let latest = addRelTime base.requestedBefore async.settlementDeadlineWindow
+      attempt label times = requestInAt d deposits times alice alice label 10.0 None
+  refused "an earlier deadline" =<< attempt "earlier" (base with deadline = Some (addRelTime base.requestedBefore (microseconds 1)))
+  refused "the vault's own deadline, set by the requester" =<< attempt "same" (base with deadline = Some latest)
+  r <- succeeded "a request with no deadline" =<< attempt "none" base
   forA_ r.allocationRequests $ \(_, ar) -> forA_ ar.allocations $ \spec ->
-    assertMsg ("committed until " <> show chosen <> ", not " <> show spec.settlementDeadline) (spec.settlementDeadline == Some chosen)
+    assertMsg ("committed until " <> show latest <> ", not " <> show spec.settlementDeadline) (spec.settlementDeadline == Some latest)
+
+-- | Every fill charges at most the fee the view showed when the request was made, whether the vault charges its view's
+-- fee or one set by rule, which it says it does.
+fillFeesStayWithinTheirCap : Harness -> Script ()
+fillFeesStayWithinTheirCap h = forA_ [False, True] $ \byRule -> do
+  let fees = plainConfig with depositFeeBps = 100; mintFeeBps = 100; withdrawFeeBps = 100; redeemFeeBps = 100; feeByRule = byRule
+  eachQueuedDirectionOf fees h $ \d q deposits -> do
+    async <- asyncViewOf d deposits
+    when byRule (TextMap.lookup requestFeeKey async.meta.values === Some "rule")
+    alice <- allocateParty "alice"
+    provide d deposits alice 40.0
+    v <- viewOf d
+    let capBps = intToDecimal (if deposits then v.depositFeeBps else v.redeemFeeBps)
+    r <- succeeded "a request" =<< requestIn d deposits alice alice "capped" 40.0 None
+    _ <- fundRequest q r
+    trees <- q.fill
+    let fills = [e | e <- eventsOf v (reportsIn trees), isFill e]
+    assertMsg "the request is filled" (fills /= [])
+    forA_ fills $ \case
+      Deposited {assets, fee} ->
+        assertMsg ("a fee of " <> show fee <> " on " <> show assets <> " is within the cap") (fee <= up assets capBps 10000.0)
+      Withdrew {assets, fee} ->
+        assertMsg ("a fee of " <> show fee <> " on " <> show (assets + fee) <> " is within the cap") (fee <= up (assets + fee) capBps 10000.0)
+      _ -> pure ()
 
 -- | A vault declaring a minimum request refuses a smaller one and accepts one of exactly that size.
 requestsBelowTheMinimumAreRefused : Harness -> Script ()

@@ -42,6 +42,8 @@ data Env = Env with
   vaultCid : ContractId Q.ReferenceQueuedDepositVault
   priceCid : ContractId ReferencePrice
   vaultId : Text
+  fillFeeBps : Optional Int
+    -- ^ The fee each fill names, for a vault that charges by rule.
 
 window : RelTime
 window = days 1
@@ -56,7 +58,15 @@ setup = setupMin None
 
 -- | The vault, refusing deposit requests below the minimum given.
 setupMin : Optional Decimal -> Script Env
-setupMin minRequest = do
+setupMin minRequest = setupTerms 0 0 minRequest openTerms
+
+-- | Terms that charge the view's fee at the fill and take a requester's earlier deadline.
+openTerms : Q.RequestTerms
+openTerms = Q.RequestTerms with feeByRule = False; requesterDeadline = True
+
+-- | The vault with the deposit and redemption fees, minimum and request terms given.
+setupTerms : Int -> Int -> Optional Decimal -> Q.RequestTerms -> Script Env
+setupTerms depositFeeBps redeemFeeBps minRequest terms = do
   usd <- setupTokenRegistry "usdAdmin"
   shares <- setupTokenRegistry "registrar"
   let registrar = shares.admin
@@ -72,12 +82,13 @@ setupMin minRequest = do
       custodian = basicAccount custodian
       underlyingInstrument = V2.InstrumentId with admin = usd.admin; id = "USD"
       shareInstrument = V2.InstrumentId with admin = registrar; id = vaultId
-      depositFeeBps = 0
-      redeemFeeBps = 0
+      depositFeeBps
+      redeemFeeBps
       executors = [venue]
       settlementDeadlineWindow = window
       paused = False
       minRequest
+      terms
       underlyingTransferFactory = toInterfaceContractId usd.rulesCid
       underlyingFactories = factoriesOf usd
       shareFactories = factoriesOf shares
@@ -85,7 +96,9 @@ setupMin minRequest = do
       priceLimits = generousLimits
   priceCid <- submit (actAs [registrar, custodian]) do
     createCmd (firstPrice vaultId registrar custodian [venue] 0.0 0.0 None now (addRelTime now (hours 1)))
-  pure Env with usd; shares; registrar; custodian; venue; alice; vaultCid; priceCid; vaultId
+  pure Env with
+    usd; shares; registrar; custodian; venue; alice; vaultCid; priceCid; vaultId
+    fillFeeBps = if terms.feeByRule then Some depositFeeBps else None
 
 usdOf : Env -> Party -> Decimal -> Script (ContractId V2.Holding)
 usdOf env party amount = do
@@ -241,6 +254,7 @@ fulfilCmd env requests prices batch = exerciseCmd env.vaultCid Q.ReferenceQueued
   batch
   requestCids = map (.requestCid) requests
   priceCids = prices
+  feeBps = env.fillFeeBps
   underlyingExtraArgs = tokenArgs env.usd
   shareExtraArgs = tokenArgs env.shares
 
@@ -894,7 +908,7 @@ providerAccountEscrowIsFulfilled = script do
   locked <- lockedTokens env.usd [req.underlyingAllocation]
   Right () <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked)) do
     exerciseCmd next.vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
-      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []
+      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []; feeBps = None
       underlyingExtraArgs = args; shareExtraArgs = tokenArgs env.shares
   tokens env (sharesId env) env.alice >>= (=== 100.0)
   tokens env (usdId env) env.custodian >>= (=== 100.0)
@@ -922,7 +936,7 @@ providerAccountReceiverIsIssuedShares = script do
   locked <- lockedTokens env.usd [req.underlyingAllocation]
   Right () <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked)) do
     exerciseCmd next.vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
-      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []
+      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []; feeBps = None
       underlyingExtraArgs = tokenArgs env.usd; shareExtraArgs = args
   held <- query @Token env.alice
   sum [h.holding.amount | (_, h) <- held, h.holding.account == account, h.holding.instrumentId == sharesId env] === 100.0
@@ -943,7 +957,7 @@ executorCannotForgeARequest = script do
       vaultId = env.vaultId; vaultRegistrar = env.registrar; executors = [env.venue]
       requester = env.alice; sender = basicAccount env.alice; receiverAccount = basicAccount bob; receiver = bob; label = "r1"; assets = 100.0; anchor = coerceContractId req.requestCid
       underlyingAllocation = req.underlyingAllocation; shareAllocation = bobs
-      expiresAt = forgedAt; requestedBefore = forgedAt; minSharesOut = None
+      expiresAt = forgedAt; requestedBefore = forgedAt; minSharesOut = None; feeCapBps = 0
 
 -- | A copy of the vault and its price under another id and its own custodian, with the same registrar and executors.
 anotherVault : Env -> Text -> Script Env
@@ -1035,7 +1049,7 @@ executorCannotSignARequestAsRegistrar = script do
       vaultId = env.vaultId; vaultRegistrar = env.venue; executors = [env.venue]
       requester = env.alice; sender = basicAccount env.alice; receiverAccount = basicAccount env.venue; receiver = env.venue; label = "r1"; assets = 100.0; anchor = coerceContractId req.requestCid
       underlyingAllocation = req.underlyingAllocation; shareAllocation = venues
-      expiresAt = forgedAt; requestedBefore = forgedAt; minSharesOut = None
+      expiresAt = forgedAt; requestedBefore = forgedAt; minSharesOut = None; feeCapBps = 0
   failsWith "request.vaultRegistrar" =<<
     fulfilAs env env.venue [req with requestCid = forged; shareAllocation = venues]
   tokens env (sharesId env) env.venue >>= (=== 0.0)
@@ -1126,7 +1140,7 @@ pendingCountsTheirLiveRequestsOnce = script do
       vaultId = env.vaultId; vaultRegistrar = env.venue; executors = [env.venue]
       requester = env.alice; sender = basicAccount env.alice; receiverAccount = basicAccount env.alice; receiver = env.alice; label = "f1"; assets = 1000.0; anchor = coerceContractId r1.requestCid
       underlyingAllocation = r1.underlyingAllocation; shareAllocation = r1.shareAllocation
-      expiresAt = addRelTime forgedAt (days 1); requestedBefore = forgedAt; minSharesOut = None
+      expiresAt = addRelTime forgedAt (days 1); requestedBefore = forgedAt; minSharesOut = None; feeCapBps = 0
   other <- anotherVault env "queued-2"
   (_, elsewhere) <- queueRequest other env.alice "o1" 30.0
   next <- nextPeriod env
@@ -1238,7 +1252,7 @@ rejectRefusesARecordTheRegistrarDidNotSign = script do
       vaultId = env.vaultId; vaultRegistrar = env.venue; executors = [env.venue]
       requester = env.alice; sender = basicAccount env.alice; receiverAccount = basicAccount env.alice; receiver = env.alice; label = "r1"; assets = 100.0; anchor = coerceContractId req.requestCid
       underlyingAllocation = req.underlyingAllocation; shareAllocation = req.shareAllocation
-      expiresAt = forgedAt; requestedBefore = forgedAt; minSharesOut = None
+      expiresAt = forgedAt; requestedBefore = forgedAt; minSharesOut = None; feeCapBps = 0
   failsWith "request.vaultRegistrar" =<< rejectAs env env.venue [req with requestCid = forged] "forged"
   unlockedUsd env env.alice >>= (=== 0.0)
 
@@ -1613,3 +1627,43 @@ viewStatesItsRequestPolicies = script do
   TextMap.lookup requestPricingKey policies === Some "period-close"
   TextMap.lookup requestFeeKey policies === Some "fill"
   TextMap.lookup fillOrderKey policies === Some "discretionary"
+
+-- Request terms
+-----------------
+
+-- | A vault charging by rule takes the executors' fee up to the one its view showed at the request, and refuses a fee
+-- above it, below nothing, or a fill that names none.
+ruleFeesStayWithinTheCap : Script ()
+ruleFeesStayWithinTheCap = script do
+  env <- setupTerms 100 0 None (openTerms with feeByRule = True)
+  (_, req) <- queueRequest env env.alice "r1" 100.0
+  ready <- readyToFill env [req]
+  failsWith "the fill's fee is at most the one shown when the request was made" =<< fulfilNowTree (ready with fillFeeBps = Some 101) env.venue [req]
+  failsWith "the executors set the fee of a vault that charges by rule" =<< fulfilNowTree (ready with fillFeeBps = None) env.venue [req]
+  failsWith "the fill's fee is not negative" =<< fulfilNowTree (ready with fillFeeBps = Some (-1)) env.venue [req]
+  Right tree <- fulfilNowTree (ready with fillFeeBps = Some 60) env.venue [req]
+  reported tree === [Deposited with
+    assets = 100.0; shares = 99.4; fee = 0.6; priceShares = 0.0000000001; priceAssets = 0.0000000001
+    fromRequest = Some (RequestRef 0 "r1"); batch = None]
+
+-- | A vault charging its view's fee refuses a fill that names one of its own.
+viewFeesAreNotSetByTheExecutors : Script ()
+viewFeesAreNotSetByTheExecutors = script do
+  env <- setupTerms 100 0 None openTerms
+  (_, req) <- queueRequest env env.alice "r1" 100.0
+  ready <- readyToFill env [req]
+  failsWith "the vault charges the fee its view shows" =<< fulfilNowTree (ready with fillFeeBps = Some 0) env.venue [req]
+
+-- | A vault that sets every deadline refuses a request naming one, and says so on its view.
+vaultSetDeadlinesAreNotChosen : Script ()
+vaultSetDeadlinesAreNotChosen = script do
+  env <- setupTerms 0 0 None (openTerms with requesterDeadline = False)
+  vd <- vaultDisclosure env
+  (requestedAt, requestedBefore) <- walletTimes env
+  failsWith "the vault sets every request's deadline" =<< trySubmit (actAs env.alice <> discloseMany [vd]) do
+    exerciseCmd (toInterfaceContractId env.vaultCid : ContractId VaultAsyncDeposit) Vault_RequestDeposit with
+      sender = basicAccount env.alice; label = "r1"; assets = 10.0; receiver = basicAccount env.alice; minSharesOut = None
+      requestedAt; requestedBefore; deadline = Some (addRelTime requestedBefore (hours 1)); actors = [env.alice]
+      extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+  Some async <- queryInterfaceContractId env.registrar (toInterfaceContractId @VaultAsyncDeposit env.vaultCid)
+  TextMap.lookup requestDeadlineKey async.meta.values === Some "vault"

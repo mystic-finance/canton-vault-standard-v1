@@ -3,11 +3,11 @@ module Canton.Vault.Reference.Queue where
 
 import DA.List (dedup, sort, unique)
 import DA.Map qualified as Map
-import DA.Optional (fromOptional, isSome)
+import DA.Optional (fromOptional, isNone, isSome)
 import DA.TextMap qualified as TextMap
 import DA.Time (RelTime, addRelTime, isLedgerTimeGE, isLedgerTimeLT)
 
-import Canton.Api.Vault.V1 (fillOrderKey, minRequestKey, requestFeeKey, requestPricingKey)
+import Canton.Api.Vault.V1 (fillOrderKey, minRequestKey, requestDeadlineKey, requestFeeKey, requestPricingKey)
 import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Reference.Log
 import Canton.Vault.Reference.V1 (ReferencePrice(..))
@@ -23,13 +23,23 @@ import Splice.TokenStandard.Utils
 queuedRequestId : Int
 queuedRequestId = 0
 
+-- | How a queued vault fixes its requests' fees and deadlines.
+data RequestTerms = RequestTerms with
+    feeByRule : Bool
+      -- ^ Whether the executors set each fill's fee, at most the one the view showed when the request was made, rather
+      -- than charging the view's fee at the fill.
+    requesterDeadline : Bool
+      -- ^ Whether a request may set a deadline earlier than its `requestedBefore` plus the window.
+  deriving (Eq, Show, Serializable)
+
 -- | A request's escrow deadline, the requester's or its `requestedBefore` plus the window, once its times are checked.
-requestDeadline : RelTime -> Time -> Time -> Optional Time -> Update Time
-requestDeadline window requestedAt requestedBefore deadline = do
+requestDeadline : RequestTerms -> RelTime -> Time -> Time -> Optional Time -> Update Time
+requestDeadline terms window requestedAt requestedBefore deadline = do
   started <- isLedgerTimeGE requestedAt
   require "the request's requestedAt is not after the ledger time" started
   open <- isLedgerTimeLT requestedBefore
   require "the request is made before its requestedBefore" open
+  require "the vault sets every request's deadline" (terms.requesterDeadline || isNone deadline)
   let latest = addRelTime requestedBefore window
       chosen = fromOptional latest deadline
   require "the deadline is after the request's requestedBefore" (chosen > requestedBefore)
@@ -49,13 +59,28 @@ requestLegId requester label leg =
 redemptionAccount : Party -> V2.Account
 redemptionAccount registrar = V2.Account with owner = Some registrar; provider = None; id = "redemptions"
 
--- | How the queued vaults treat requests: priced once their period has closed, charged the fee at the fill, sharing a
+-- | How the queued vaults treat requests: priced once their period has closed, charged as their terms say, sharing a
 -- shortfall in the fill order given, and refused below the minimum, if any.
-requestPolicies : Text -> Optional Decimal -> Metadata
-requestPolicies fillOrder minRequest = Metadata with
+requestPolicies : RequestTerms -> Text -> Optional Decimal -> Metadata
+requestPolicies terms fillOrder minRequest = Metadata with
   values = TextMap.fromList $
-    [(requestPricingKey, "period-close"), (requestFeeKey, "fill"), (fillOrderKey, fillOrder)]
+    [ (requestPricingKey, "period-close")
+    , (requestFeeKey, if terms.feeByRule then "rule" else "fill")
+    , (fillOrderKey, fillOrder)
+    , (requestDeadlineKey, if terms.requesterDeadline then "requester" else "vault") ]
       <> [(minRequestKey, show m) | Some m <- [minRequest]]
+
+-- | The fee a fill charges in basis points: the executors' under a rule, no more than the request's cap, or the
+-- view's at the fill.
+fillFeeBps : RequestTerms -> Int -> Optional Int -> Int -> Update Int
+fillFeeBps terms viewFeeBps feeBps capBps = case (terms.feeByRule, feeBps) of
+  (True, Some f) -> do
+    require "the fill's fee is not negative" (f >= 0)
+    require "the fill's fee is at most the one shown when the request was made" (f <= capBps)
+    pure f
+  (True, None) -> fail "the executors set the fee of a vault that charges by rule"
+  (False, None) -> pure viewFeeBps
+  (False, Some _) -> fail "the vault charges the fee its view shows"
 
 data Factories = Factories with
     allocationFactory : ContractId V2.AllocationFactory
@@ -96,6 +121,8 @@ template RequestAllocations
     requestedAt : Time
     fundBy : Time
       -- ^ The request's `requestedBefore`: allocations are bound before it, so none is made knowing the price.
+    feeCapBps : Int
+      -- ^ The fee the view showed when the request was made.
   where
     signatory vaultRegistrar
     observer requester, receiver, executors

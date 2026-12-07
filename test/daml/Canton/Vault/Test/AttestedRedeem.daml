@@ -90,6 +90,7 @@ fillTree env requests = do
       priceCids = prices
       poolHoldingCids = map toInterfaceContractId pool
       heldHoldingCids = map toInterfaceContractId held
+      feeBps = env.fillFeeBps
       underlyingExtraArgs = tokenArgs env.usd
       shareExtraArgs = tokenArgs env.shares
 

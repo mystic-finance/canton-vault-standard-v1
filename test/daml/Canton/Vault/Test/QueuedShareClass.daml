@@ -47,7 +47,7 @@ setupQueuedClass = do
       vaultId = "class-usd"; vaultRegistrar = registrar; custodian = basicAccount usdCustodian
       underlyingInstrument = V2.InstrumentId with admin = usd.admin; id = "USD"
       shareInstrument = classShares; depositFeeBps = 0; redeemFeeBps = 0; executors = [venue]
-      settlementDeadlineWindow = QD.window; paused = False; minRequest = None
+      settlementDeadlineWindow = QD.window; paused = False; minRequest = None; terms = QD.openTerms
       underlyingTransferFactory = toInterfaceContractId usd.rulesCid
       underlyingFactories = QD.factoriesOf usd; shareFactories = QD.factoriesOf shares
       pricing; priceLimits = generousLimits
@@ -58,7 +58,7 @@ setupQueuedClass = do
       vaultId = "class-cad"; vaultRegistrar = registrar; custodian = basicAccount cadCustodian
       underlyingInstrument = V2.InstrumentId with admin = cad.admin; id = "USD"
       shareInstrument = classShares; depositFeeBps = 0; redeemFeeBps = 0; depositCap = None; executors = [venue]
-      settlementDeadlineWindow = QR.window; paused = False; minRequest = None
+      settlementDeadlineWindow = QR.window; paused = False; minRequest = None; terms = QR.openTerms
       underlyingTransferFactory = toInterfaceContractId cad.rulesCid
       underlyingFactories = QR.factoriesOf cad; shareFactories = QR.factoriesOf shares
       pricing; priceLimits = generousLimits; fillOrder = "discretionary"
@@ -71,10 +71,10 @@ setupQueuedClass = do
   pure QueuedClass with
     usd = QD.Env with
       usd; shares; registrar; custodian = usdCustodian; venue; alice
-      vaultCid = depositCid; priceCid = depositPrice; vaultId = "class-usd"
+      vaultCid = depositCid; priceCid = depositPrice; vaultId = "class-usd"; fillFeeBps = None
     cad = QR.Env with
       usd = cad; shares; registrar; custodian = cadCustodian; venue; alice
-      vaultCid = redeemCid; priceCid = redeemPrice; vaultId = "class-cad"; shareId = "class-1"
+      vaultCid = redeemCid; priceCid = redeemPrice; vaultId = "class-cad"; shareId = "class-1"; fillFeeBps = None
     oracle; classCid
 
 -- | One share at a dollar, or a dollar twenty-five in the second registry's instrument.
