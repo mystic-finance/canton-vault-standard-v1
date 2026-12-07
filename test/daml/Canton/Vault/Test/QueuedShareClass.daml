@@ -96,8 +96,7 @@ openOn c classCid closed valuationCid = do
     exerciseCmd classCid ShareClass_Open with
       closed; flowCids = map fst flows; valuationCid; validUntil = addRelTime now (hours 1)
 
--- | Ends both members' periods at their end and opens the class's next, the redemption member filling the allotments
--- given.
+-- | Ends both members' periods and opens the class's next, with the redemption member's allotments given.
 rollClass : QueuedClass -> [(Int, Decimal)] -> Text -> Script QueuedClass
 rollClass c allotments attestationId = do
   usd <- QD.current c.usd

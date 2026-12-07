@@ -209,9 +209,7 @@ template ReferenceQueuedRedeemVault
           feeCapBps = r.feeCapBps
 
     nonconsuming choice ReferenceQueuedRedeemVault_Fulfil : ()
-      -- ^ Fill requests in one transaction; one that fails fails them all. Each fills its allotment at the price struck
-      -- when the first period after its `requestedBefore` that could fill it opened, or the current one if less; the
-      -- held rest of a request filled in part takes the current one.
+      -- ^ Fill requests together, each at its struck price or the current if less; a held rest at the current.
       with
         priceCid : ContractId VaultPrice
           -- ^ The current price.

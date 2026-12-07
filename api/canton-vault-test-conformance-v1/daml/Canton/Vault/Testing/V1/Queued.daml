@@ -83,8 +83,7 @@ queuedDirectionsHaveNoInstantPath h = eachQueuedDirection h $ \d _ deposits -> d
     refused "an instant withdrawal" =<< perform d [alice] (Withdraw 1.0 me me None)
     refused "an instant redemption" =<< perform d [alice] (Redeem 1.0 me me None)
 
--- | A request publishes allocation requests under the vault's executors, committed until its `requestedBefore` plus
--- the window, and the vault says when requests are priced, when their fee is fixed and how they share a shortfall.
+-- | A request's allocations name the executors and the window's end, and the view states the vault's request keys.
 requestsPublishTheirTerms : Harness -> Script ()
 requestsPublishTheirTerms h = eachQueuedDirection h $ \d _ deposits -> do
   alice <- allocateParty "alice"
@@ -104,9 +103,7 @@ requestsPublishTheirTerms h = eachQueuedDirection h $ \d _ deposits -> do
       Some t -> assertMsg ("committed until " <> show deadline <> ", not " <> show t) (t == deadline)
       None -> abort "an allocation is requested with no deadline"
 
--- | A request is refused if its `requestedAt` is after the ledger time, if it is made at or after its
--- `requestedBefore`, or if its deadline is past the vault's window or not after its `requestedBefore`; an earlier
--- deadline it chooses is the one its allocations are committed until, unless the vault sets every deadline.
+-- | The vault checks a request's times and deadline, and commits its escrow until an earlier deadline it allows.
 requestTimesAreChecked : Harness -> Script ()
 requestTimesAreChecked h = eachQueuedDirection h $ \d _ deposits -> do
   alice <- allocateParty "alice"
@@ -128,8 +125,7 @@ requestTimesAreChecked h = eachQueuedDirection h $ \d _ deposits -> do
       forA_ r.allocationRequests $ \(_, ar) -> forA_ ar.allocations $ \spec ->
         assertMsg ("committed until " <> show chosen <> ", not " <> show spec.settlementDeadline) (spec.settlementDeadline == Some chosen)
 
--- | A vault that sets every request's deadline says so, refuses any deadline a requester sets, even its own, and
--- commits a request's allocations until its `requestedBefore` plus the window.
+-- | A vault that sets every deadline says so, refuses any a requester sets, and commits escrow to the window's end.
 vaultSetDeadlinesRefuseTheRequesters : Harness -> Script ()
 vaultSetDeadlinesRefuseTheRequesters h = eachQueuedDirectionOf (plainConfig with vaultSetsDeadline = True) h $ \d _ deposits -> do
   alice <- allocateParty "alice"
@@ -145,8 +141,7 @@ vaultSetDeadlinesRefuseTheRequesters h = eachQueuedDirectionOf (plainConfig with
   forA_ r.allocationRequests $ \(_, ar) -> forA_ ar.allocations $ \spec ->
     assertMsg ("committed until " <> show latest <> ", not " <> show spec.settlementDeadline) (spec.settlementDeadline == Some latest)
 
--- | Every fill charges at most the fee the view showed when the request was made, whether the vault charges its view's
--- fee or one set by rule, which it says it does.
+-- | Every fill's fee is at most the one the view showed at the request, with or without a fee rule.
 fillFeesStayWithinTheirCap : Harness -> Script ()
 fillFeesStayWithinTheirCap h = forA_ [False, True] $ \byRule -> do
   let fees = plainConfig with depositFeeBps = 100; mintFeeBps = 100; withdrawFeeBps = 100; redeemFeeBps = 100; feeByRule = byRule
@@ -245,9 +240,7 @@ minimumsAreHonoured h = eachQueuedDirection h $ \d q deposits -> do
   receivedBy d deposits alice >>= (=== before)
   pendingOf d q deposits r.requestId (basic alice) >>= (=== 40.0)
 
--- | Each fill names a batch, which no fill in another transaction shares, and the price and fee it was made at, from
--- which its shares follow: for a deposit, the assets less the fee at the price, and for a redemption, the shares at
--- the price less the fee.
+-- | Each fill names a batch no other transaction shares, and the price and fee its amounts follow from.
 fillsNameTheirPriceAndBatch : Harness -> Script ()
 fillsNameTheirPriceAndBatch h = eachQueuedDirection h $ \d q deposits -> do
   alice <- allocateParty "alice"

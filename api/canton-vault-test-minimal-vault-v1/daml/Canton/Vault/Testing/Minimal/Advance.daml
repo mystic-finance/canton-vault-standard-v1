@@ -1,4 +1,4 @@
--- | Anyone may open the minimal vault's next period, and what opens depends only on the vault, its growth or its valuer's value of the period's end.
+-- | Anyone may open the minimal vault's next period, at a value set by the vault alone or by its valuer.
 module Canton.Vault.Testing.Minimal.Advance where
 
 import DA.List (head, last, sortOn)

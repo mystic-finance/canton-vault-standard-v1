@@ -13,9 +13,7 @@ import Canton.Vault.Testing.V1.Harness
 import Canton.Vault.Testing.V1.Quote (accrued, down, gross, net, up)
 import Canton.Vault.Testing.V1.Read
 
--- | Each instant action is reported once, with what moved, the price it was made at and the fee it took, to the
--- parties of both accounts and the actors. A vault with a queue must report; one without may not, and then this is
--- skipped. It runs on a vault with fees if the implementation offers one.
+-- | Each instant action is reported once, with its price and fee, to both accounts' parties and the actors.
 instantActionsAreReported : Harness -> Script ()
 instantActionsAreReported h = do
   withFees <- h.deploy (plainConfig with depositFeeBps = 30; mintFeeBps = 30; withdrawFeeBps = 250; redeemFeeBps = 250)

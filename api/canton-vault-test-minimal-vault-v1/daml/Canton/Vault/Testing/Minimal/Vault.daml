@@ -1,6 +1,4 @@
--- | A minimal vault, independent of the reference: instant both ways, no fees, totals fixed for each period on the
--- contract, which is its own price. Each action adds what it moved to one of the vault's books, and opening a period
--- folds them all in. Shares and the underlying are Splice test tokens.
+-- | A minimal vault apart from the reference: instant, no fees, its own price, actions booked per period.
 module Canton.Vault.Testing.Minimal.Vault where
 
 import DA.Action (filterA, when)
@@ -20,8 +18,7 @@ import Canton.Api.Vault.V1
 import Canton.Vault.Delegation.V1
 import Canton.Api.Vault.EventLog.V1
 
--- | The context keys this vault reads: the sender's holdings, the owner's shares, the pool paid out from, and the
--- book the action is added to.
+-- | The context keys for the sender's holdings, the owner's shares, the pool paid from, and the action's book.
 fundsKey, sharesKey, poolKey, bookKey : Text
 fundsKey = "minimal-vault/funds"
 sharesKey = "minimal-vault/shares"

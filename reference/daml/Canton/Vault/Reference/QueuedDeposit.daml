@@ -204,8 +204,7 @@ template ReferenceQueuedDepositVault
           feeCapBps = r.feeCapBps
 
     nonconsuming choice ReferenceQueuedDepositVault_Fulfil : ()
-      -- ^ Fulfil requests in one transaction; one that fails fails them all. Each fills at the first price struck at
-      -- or after its `requestedBefore`, or the current one if fewer shares.
+      -- ^ Fulfil requests together, each at its struck price, or the current one if that gives fewer shares.
       with
         priceCid : ContractId VaultPrice
           -- ^ The current price.

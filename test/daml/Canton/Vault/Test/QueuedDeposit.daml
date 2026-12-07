@@ -169,8 +169,7 @@ priceDisclosure env = do
   now <- current env
   fromSome <$> queryDisclosure env.registrar now.priceCid
 
--- | A wallet's request times: made now, and made and funded before the live price's period ends, or within the hour
--- once it has ended.
+-- | A wallet's request times: now, and the live period's end or, once it has ended, an hour from now.
 walletTimes : Env -> Script (Time, Time)
 walletTimes env = do
   t <- getTime
@@ -1125,8 +1124,7 @@ requestWorthNothingAtFulfilmentIsRefused = script do
 -- Pending
 -----------
 
--- | A party's pending deposits under the id `0`: each of their live requests, once, whatever price they wait for. Not
--- another party's, another vault's, an expired one, or a record the registrar did not sign; another id counts nothing.
+-- | Pending deposits count each live request of the party's own, of this vault, once, and nothing else.
 pendingCountsTheirLiveRequestsOnce : Script ()
 pendingCountsTheirLiveRequestsOnce = script do
   env <- setup
@@ -1362,8 +1360,7 @@ aFillNamesTheFeeItTook = script do
     assets = 100.0; shares = 99.0; fee = 1.0; priceShares = 0.0000000001; priceAssets = 0.0000000001
     fromRequest = Some (RequestRef 0 "r1"); batch = None]
 
--- | Filled a period late after the price fell, a deposit gets the struck price, not the cheaper current one, and its
--- event names the struck price.
+-- | Filled late after the price fell, a deposit gets and reports the struck price, not the cheaper current one.
 aLateFillAfterAFallGetsTheStruckPrice : Script ()
 aLateFillAfterAFallGetsTheStruckPrice = script do
   (env, r1) <- withAPendingDeposit
@@ -1602,8 +1599,7 @@ anchorsGoWithTheirRequests = script do
   Right () <- rejectAs ready env.venue [rejected] "receiver blocked"
   query @Q.RequestAnchor env.registrar >>= (=== []) . map snd
 
--- | A price struck early, before a request's `requestedBefore`, is not the request's: it still binds, and fills only
--- at the first price opened at or after its `requestedBefore`.
+-- | A request fills at the first price opened at or after its `requestedBefore`, not one struck before it.
 anEarlyRollLeavesARequestToTheNextPrice : Script ()
 anEarlyRollLeavesARequestToTheNextPrice = script do
   env <- setup
@@ -1631,8 +1627,7 @@ viewStatesItsRequestPolicies = script do
 -- Request terms
 -----------------
 
--- | A vault charging by rule takes the executors' fee up to the one its view showed at the request, and refuses a fee
--- above it, below nothing, or a fill that names none.
+-- | Under a fee rule, a fill's fee may reach the request's, but not exceed it, go negative or be missing.
 ruleFeesStayWithinTheCap : Script ()
 ruleFeesStayWithinTheCap = script do
   env <- setupTerms 100 0 None (openTerms with feeByRule = True)

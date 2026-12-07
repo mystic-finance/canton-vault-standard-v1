@@ -102,8 +102,7 @@ convertAt reader ds vaultCid priceCid = trySubmit (actAs reader <> discloseMany 
 -- Tests
 ---------
 
--- | A party the reference vault and its price are disclosed to reads their views and a conversion, which a plain fetch
--- cannot.
+-- | A party the vault and its price are disclosed to reads their views and a conversion, as a fetch can't.
 anyDisclosedPartyReadsTheReferenceVault : Script ()
 anyDisclosedPartyReadsTheReferenceVault = script do
   (f, rolled) <- setupEarned

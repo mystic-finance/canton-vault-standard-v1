@@ -39,8 +39,7 @@ setupOracleOrdered fillOrder = do
   let env' = env with vaultCid
   pure (env', oracle)
 
--- | Rolls the vault on the oracle's price at the end of the period, filling the given share of each earlier period's
--- requests.
+-- | Rolls the vault at the period's end on the oracle's price, with the allotments given.
 rollAt : Env -> Party -> Decimal -> [(Int, Decimal)] -> Script (Either SubmitError Env)
 rollAt env oracle price allotments = do
   now <- current env

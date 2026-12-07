@@ -165,8 +165,7 @@ maxLimitsAreExact h = forA_ configs $ \config -> withHistory h config 31 $ \d ->
       , plainConfig with depositFeeBps = 30; mintFeeBps = 30; withdrawFeeBps = 250; redeemFeeBps = 250; depositCap = Some 500.0
       , plainConfig ]
 
--- | Shares under a lock that hasn't expired count as none, and no exit burns them; a lock without
--- an `expiresAt` hasn't.
+-- | Shares under an unexpired lock, one without an `expiresAt` included, count as none and are never burned.
 lockedSharesAreNotRedeemed : Harness -> Script ()
 lockedSharesAreNotRedeemed h = withHistory h plainConfig 61 $ \d -> case d.lockShares of
   None -> skip (h.name <> " can't lock shares")
@@ -503,8 +502,7 @@ publicReadsServeTheView h = withHistory h plainConfig 71 $ \d -> do
         exerciseCmd vaultCid Vault_PublicConvertToAssets with priceCid; shares = 10.0; actors = [dave]
       public === worth
 
--- | Opening the next period publishes a new price that does not start before it was published, and the last one is
--- archived or ends before it starts.
+-- | A new period's price starts no earlier than it is published, and the last one is gone or ended by then.
 pricesDoNotOverlap : Harness -> Script ()
 pricesDoNotOverlap h = withHistory h plainConfig 73 $ \d -> do
   oldCid <- d.price

@@ -26,8 +26,7 @@ queuedRequestId = 0
 -- | How a queued vault fixes its requests' fees and deadlines.
 data RequestTerms = RequestTerms with
     feeByRule : Bool
-      -- ^ Whether the executors set each fill's fee, at most the one the view showed when the request was made, rather
-      -- than charging the view's fee at the fill.
+      -- ^ Whether the executors set each fill's fee, up to the one shown at the request.
     requesterDeadline : Bool
       -- ^ Whether a request may set a deadline earlier than its `requestedBefore` plus the window.
   deriving (Eq, Show, Serializable)
@@ -59,8 +58,7 @@ requestLegId requester label leg =
 redemptionAccount : Party -> V2.Account
 redemptionAccount registrar = V2.Account with owner = Some registrar; provider = None; id = "redemptions"
 
--- | How the queued vaults treat requests: priced once their period has closed, charged as their terms say, sharing a
--- shortfall in the fill order given, and refused below the minimum, if any.
+-- | The queued vaults' request policies: period-close pricing, and the terms, fill order and minimum given.
 requestPolicies : RequestTerms -> Text -> Optional Decimal -> Metadata
 requestPolicies terms fillOrder minRequest = Metadata with
   values = TextMap.fromList $
@@ -70,8 +68,7 @@ requestPolicies terms fillOrder minRequest = Metadata with
     , (requestDeadlineKey, if terms.requesterDeadline then "requester" else "vault") ]
       <> [(minRequestKey, show m) | Some m <- [minRequest]]
 
--- | The fee a fill charges in basis points: the executors' under a rule, no more than the request's cap, or the
--- view's at the fill.
+-- | A fill's fee in basis points: the executors' under a rule, capped at the request's, or the view's.
 fillFeeBps : RequestTerms -> Int -> Optional Int -> Int -> Update Int
 fillFeeBps terms viewFeeBps feeBps capBps = case (terms.feeByRule, feeBps) of
   (True, Some f) -> do
