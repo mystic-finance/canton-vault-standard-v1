@@ -65,7 +65,7 @@ deployMinimal = do
   let vault = MinimalVault with
         registrar; custodian = pool; vaultId; underlying; shares = shareInstrument
         transferFactory = toInterfaceContractId rules; totalShares = 0.0; totalAssets = 0.0
-        validFrom = now; validUntil = addRelTime now (hours 1); growthPerSecond = 0.0; books = 4
+        validFrom = now; validUntil = addRelTime now (hours 1); growthPerSecond = 0.0; valuer = None; books = 4
   _ <- submit (actAs [registrar, custodian]) (createCmd vault *> forA (emptyBooks vault) createCmd)
   let vaultDisclosed = do
         cid <- current
@@ -152,7 +152,7 @@ aCustodianAccountWithNoOwnerIsRefused = do
       underlying = InstrumentId with admin = usd; id = "USD"
       shares = InstrumentId with admin = registrar; id = "minimal-1"
       transferFactory = toInterfaceContractId rules; totalShares = 0.0; totalAssets = 0.0
-      validFrom = now; validUntil = addRelTime now (hours 1); growthPerSecond = 0.0; books = 4
+      validFrom = now; validUntil = addRelTime now (hours 1); growthPerSecond = 0.0; valuer = None; books = 4
 
 -- | The vault prices nothing at another vault's price, even one under its own registrar that it can read.
 anotherVaultsPriceIsRefused : Script ()

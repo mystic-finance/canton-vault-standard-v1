@@ -1,4 +1,4 @@
--- | Anyone may open the minimal vault's next period, and what opens, its growth included, depends only on the vault.
+-- | Anyone may open the minimal vault's next period, and what opens depends only on the vault, its growth or its valuer's value of the period's end.
 module Canton.Vault.Testing.Minimal.Advance where
 
 import DA.List (head, last, sortOn)
@@ -14,6 +14,7 @@ import Canton.Vault.Testing.Minimal.Vault
 
 data Setup = Setup with
   registrar : Party
+  valuer : Party
   stranger : Party
   vaultCid : ContractId MinimalVault
   vault : MinimalVault
@@ -27,6 +28,7 @@ setup = do
   usd <- allocateParty "usdAdmin"
   registrar <- allocateParty "minimalRegistrar"
   custodian <- allocateParty "minimalCustodian"
+  valuer <- allocateParty "valuer"
   stranger <- allocateParty "stranger"
   rules <- submit usd (createCmd TokenRules with admin = usd)
   now <- getTime
@@ -36,7 +38,7 @@ setup = do
         underlying = InstrumentId with admin = usd; id = "USD"
         shares = InstrumentId with admin = registrar; id = "minimal-1"
         transferFactory = toInterfaceContractId rules; totalShares = 10.0; totalAssets = 12.0
-        validFrom = now; validUntil = addRelTime now (hours 1); growthPerSecond = 0.000001; books = 2
+        validFrom = now; validUntil = addRelTime now (hours 1); growthPerSecond = 0.000001; valuer = Some valuer; books = 2
   vaultCid <- submit (actAs [registrar, custodian]) (createCmd vault)
   bookCids <- submit registrar (forA (emptyBooks vault) createCmd)
   bookDisclosures <- forA bookCids (fmap fromSome . queryDisclosure registrar)
@@ -115,3 +117,47 @@ anAdvanceWithAnotherPeriodsBookIsRefused = do
   setTime s.vault.validUntil
   refusedFor "an advance with another period's book" "a book of the vault's current period" =<<
     advanceWith s s.stranger (take 1 s.bookCids <> [stale]) (take 1 s.bookDisclosures <> [staleD])
+
+-- At a valuation
+------------------
+
+-- | The valuer's value of the vault at the time given, disclosed to whoever opens the period.
+valuationAt : Setup -> Party -> Time -> Decimal -> Script (ContractId MinimalValuation, Disclosure)
+valuationAt s by at assets = do
+  cid <- submit by (createCmd MinimalValuation with valuer = by; registrar = s.registrar; vaultId = s.vault.vaultId; at; assets)
+  (cid,) . fromSome <$> queryDisclosure by cid
+
+advanceAt : Setup -> Party -> (ContractId MinimalValuation, Disclosure) -> Script (Either SubmitError (ContractId MinimalVault))
+advanceAt s party (valuationCid, d) = trySubmit (actAs party <> discloseMany (s.disclosed :: d :: s.bookDisclosures)) do
+  exerciseCmd s.vaultCid MinimalVault_AdvanceAtValuation with caller = party; valuationCid; bookCids = s.bookCids
+
+-- | Anyone opens the next period at the valuer's value of the period's end.
+aStrangerAdvancesAtTheValuation : Script ()
+aStrangerAdvancesAtTheValuation = do
+  s <- setup
+  valuation <- valuationAt s s.valuer s.vault.validUntil 15.0
+  setTime s.vault.validUntil
+  cid <- either (abort . show) pure =<< advanceAt s s.stranger valuation
+  Some next <- queryContractId s.registrar cid
+  assertMsg ("opened " <> show next) (next == (nextOf s.vault) with totalAssets = 15.0)
+
+aValuationByAnotherPartyIsRefused : Script ()
+aValuationByAnotherPartyIsRefused = do
+  s <- setup
+  valuation <- valuationAt s s.stranger s.vault.validUntil 15.0
+  setTime s.vault.validUntil
+  refusedFor "a valuation by another party" "a valuation by the vault's valuer" =<< advanceAt s s.stranger valuation
+
+aValuationOfAnotherTimeIsRefused : Script ()
+aValuationOfAnotherTimeIsRefused = do
+  s <- setup
+  valuation <- valuationAt s s.valuer (addRelTime s.vault.validUntil (minutes 1)) 15.0
+  setTime (addRelTime s.vault.validUntil (minutes 1))
+  refusedFor "a valuation of another time" "a valuation of the vault at its period's end" =<< advanceAt s s.stranger valuation
+
+anAdvanceAtAValuationBeforeTheEndIsRefused : Script ()
+anAdvanceAtAValuationBeforeTheEndIsRefused = do
+  s <- setup
+  valuation <- valuationAt s s.valuer s.vault.validUntil 15.0
+  setTime (addRelTime s.vault.validUntil (microseconds (-1)))
+  refusedFor "an advance before the period ends" "the period has not ended" =<< advanceAt s s.stranger valuation

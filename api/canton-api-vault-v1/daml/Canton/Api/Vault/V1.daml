@@ -306,9 +306,10 @@ minRequestKey = "canton-vault/min-request"
 -- a price, MUST NOT let a caller give itself a role or choose the outcome: their
 -- controllers come from the vault's contracts or from an authorization the
 -- vault's signatories created, or anyone may call them and what they produce
--- follows from the vault's contracts and the end of its price's period alone,
--- not from the caller's arguments, the other contracts it supplies, or when it
--- calls.
+-- follows only from the vault's contracts, the end of its price's period, and
+-- values fixed for that period by sources the vault's contracts name, such as
+-- a snapshot a named party stamps at the period's end; not from the caller's
+-- arguments, other contracts it supplies, or when it calls.
 --
 -- A delegate acts through the vault: it exercises the vault's choice as the
 -- actor, naming a `VaultDelegateAuth` (package `canton-vault-delegation-v1`)

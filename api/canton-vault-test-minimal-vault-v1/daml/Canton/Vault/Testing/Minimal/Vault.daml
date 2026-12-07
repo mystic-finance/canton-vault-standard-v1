@@ -60,6 +60,8 @@ template MinimalVault
     validFrom : Time
     validUntil : Time
     growthPerSecond : Decimal
+    valuer : Optional Party
+      -- ^ The party whose valuation at a period's end anyone may open the next period at, if any.
     books : Int
       -- ^ How many books actions spread over, so actions at once rarely name the same one.
   where
@@ -160,6 +162,25 @@ template MinimalVault
           validFrom = validUntil; validUntil = addRelTime validUntil length
           totalAssets = next.totalAssets * (1.0 + growthPerSecond * seconds)
 
+    choice MinimalVault_AdvanceAtValuation : ContractId MinimalVault
+      -- ^ Opens the next period for any caller once this one ends, at the value the vault's valuer gave its end.
+      with
+        caller : Party
+        valuationCid : ContractId MinimalValuation
+        bookCids : [ContractId MinimalBook]
+      controller caller
+      do
+        open <- isLedgerTimeLT validUntil
+        when open (fail "the period has not ended")
+        valuation <- fetch valuationCid
+        assertMsg "a valuation by the vault's valuer" (valuer == Some valuation.valuer)
+        assertMsg "a valuation of the vault at its period's end"
+          (valuation.registrar == registrar && valuation.vaultId == vaultId && valuation.at == validUntil)
+        next <- folded this bookCids
+        reopen next with
+          validFrom = validUntil; validUntil = addRelTime validUntil (subTime validUntil validFrom)
+          totalAssets = valuation.assets
+
     choice MinimalVault_Revalue : ContractId MinimalVault
       -- ^ Books a change in the pool's value from outside vault actions.
       with
@@ -169,6 +190,19 @@ template MinimalVault
       do
         next <- folded this bookCids
         reopen next with totalAssets = assets
+
+-- | A valuer's value of a vault's pool at a period's end, counting what that period's actions moved.
+template MinimalValuation
+  with
+    valuer : Party
+    registrar : Party
+    vaultId : Text
+    at : Time
+    assets : Decimal
+  where
+    signatory valuer
+    observer registrar
+    ensure assets >= 0.0
 
 -- | What the actions that named it moved in one period: one of the vault's books.
 template MinimalBook
