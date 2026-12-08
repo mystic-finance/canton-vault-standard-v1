@@ -84,12 +84,12 @@ data VaultView = VaultView with
       -- ^ The instrument the vault accepts. There is exactly one per vault.
     shareInstrument : InstrumentId
       -- ^ The instrument the vault issues, administered by `vaultRegistrar`.
-      -- Several vaults MAY issue one instrument. Their prices MUST then come
-      -- from one valuation of their combined assets: each period's prices MUST
-      -- have the same `totalShares`, `rate.asOf`, `rate.accrual`, `validFrom`
-      -- and `validUntil`, each `totalAssets` MUST be that valuation in the
-      -- vault's own underlying, and the vaults MUST have the same
-      -- `virtualShares`.
+      -- Several vaults MAY issue one instrument, each taking its own
+      -- underlying, as ERC-7575's entry points do. How they keep their
+      -- prices consistent is theirs to decide; pricing it from one
+      -- valuation of their combined assets, with the same `totalShares`,
+      -- period and `virtualShares`, stops a share bought in one being
+      -- redeemed dearer in another.
     virtualShares : Decimal
       -- ^ The shares the vault counts on top of `VaultPriceView.totalShares`
       -- when it prices, so a donation cannot profitably inflate the price
