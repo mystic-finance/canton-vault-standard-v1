@@ -6,9 +6,9 @@ import DA.TextMap qualified as TextMap
 import DA.Time (addRelTime)
 import Daml.Script
 
-import Canton.Vault.AsyncDeposit.V1
-import Canton.Vault.AsyncRedeem.V1
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.AsyncDeposit.V1
+import Canton.Api.Vault.AsyncRedeem.V1
+import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Reference.Queue qualified as Q
 import Canton.Vault.Reference.QueuedDeposit qualified as Q
 import Canton.Vault.Reference.QueuedRedeem qualified as R
@@ -27,19 +27,18 @@ import Splice.TokenStandard.Utils (basicAccount)
 reasons : TransactionTree -> [CloseReason]
 reasons tree = [reason | RequestClosed _ _ reason <- map (.event) (vaultReports tree)]
 
--- | The allocation request names the vault's executors, and each allocation's deadline is the end of the request's
--- period plus the vault's window.
+-- | The allocation request names the executors, with each deadline the request's `requestedBefore` plus the window.
 depositRequestCarriesTheExecutorsAndDeadline : Script ()
 depositRequestCarriesTheExecutorsAndDeadline = script do
   env <- QD.setup
   Right _ <- QD.requestTerms env env.alice "r1" 10.0 env.alice None
   (cid, _) <- QD.published env env.alice "r1"
   Some async <- queryInterfaceContractId @VaultAsyncDeposit env.registrar (toInterfaceContractId env.vaultCid)
-  Some vault <- queryContractId env.registrar env.vaultCid
+  Some price <- queryContractId env.registrar env.priceCid
   Some request <- queryInterfaceContractId @AR.AllocationRequest env.alice (toInterfaceContractId cid)
   request.settlement.executors === async.executors
   map (.settlementDeadline) request.allocations
-    === [Some (addRelTime vault.rateValidUntil async.settlementDeadlineWindow) | _ <- request.allocations]
+    === [Some (addRelTime price.validUntil async.settlementDeadlineWindow) | _ <- request.allocations]
 
 redeemRequestCarriesTheExecutorsAndDeadline : Script ()
 redeemRequestCarriesTheExecutorsAndDeadline = script do
@@ -47,11 +46,11 @@ redeemRequestCarriesTheExecutorsAndDeadline = script do
   Right _ <- QR.requestTerms env env.alice "r1" 10.0 env.alice None
   (cid, _) <- QR.published env env.alice "r1"
   Some async <- queryInterfaceContractId @VaultAsyncRedeem env.registrar (toInterfaceContractId env.vaultCid)
-  Some vault <- queryContractId env.registrar env.vaultCid
+  Some price <- queryContractId env.registrar env.priceCid
   Some request <- queryInterfaceContractId @AR.AllocationRequest env.alice (toInterfaceContractId cid)
   request.settlement.executors === async.executors
   map (.settlementDeadline) request.allocations
-    === [Some (addRelTime vault.rateValidUntil async.settlementDeadlineWindow) | _ <- request.allocations]
+    === [Some (addRelTime price.validUntil async.settlementDeadlineWindow) | _ <- request.allocations]
 
 -- | A dropped request is cancelled by its requester, rejected by an executor, and expired by the registrar.
 droppedDepositsSayWhoEndedThem : Script ()
@@ -130,9 +129,11 @@ eventsReachTheAccountsProviders = script do
   funds <- submit (actAs [env.alice, bank, env.usd.admin]) do
     createCmd Token with holding = V2.HoldingView with account; instrumentId = QD.usdId env; amount = 100.0; lock = None; meta = emptyMetadata
   vd <- QD.vaultDisclosure env
+  (requestedAt, requestedBefore) <- QD.walletTimes env
   _ <- submit (actAs [env.alice, bank] <> discloseMany [vd]) do
     exerciseCmd (toInterfaceContractId env.vaultCid : ContractId VaultAsyncDeposit) Vault_RequestDeposit with
       sender = account; label = "r1"; assets = 100.0; receiver = basicAccount env.alice; minSharesOut = None
+      requestedAt; requestedBefore; deadline = None
       actors = [env.alice, bank]; extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
   (cid, r) <- QD.published env env.alice "r1"
   escrowed <- QD.allocateApproved env.usd env.alice bank args cfgD r.escrow r.settlement [toInterfaceContractId funds]

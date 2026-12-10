@@ -1,0 +1,171 @@
+-- | Queued vaults in a share class: requests in each member fill at prices the class struck from one valuation.
+module Canton.Vault.Test.QueuedShareClass where
+
+import DA.Action (when)
+import DA.Assert ((===))
+import DA.Time (addRelTime, days, hours)
+import Daml.Script
+
+import Canton.Vault.Reference.QueuedDeposit qualified as Q
+import Canton.Vault.Reference.QueuedRedeem qualified as R
+import Canton.Vault.Reference.ShareClass
+import Canton.Vault.Reference.V1
+import Canton.Vault.Test.CrossAdminSettlement (setupTokenRegistry)
+import Canton.Vault.Test.Prices
+import Canton.Vault.Test.QueueSupport (generousLimits)
+import Canton.Vault.Test.QueuedDeposit qualified as QD
+import Canton.Vault.Test.QueuedRedeem qualified as QR
+
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.TokenStandard.Utils (basicAccount)
+
+data QueuedClass = QueuedClass with
+  usd : QD.Env
+    -- ^ The member taking queued deposits of dollars.
+  cad : QR.Env
+    -- ^ The member taking queued redemptions for another registry's instrument, under its own custodian.
+  oracle : Party
+  classCid : ContractId ShareClass
+
+setupQueuedClass : Script QueuedClass
+setupQueuedClass = do
+  usd <- setupTokenRegistry "usdAdmin"
+  cad <- setupTokenRegistry "cadAdmin"
+  shares <- setupTokenRegistry "registrar"
+  let registrar = shares.admin
+  usdCustodian <- allocateParty "usdCustodian"
+  cadCustodian <- allocateParty "cadCustodian"
+  venue <- allocateParty "venue"
+  alice <- allocateParty "alice"
+  oracle <- allocateParty "oracle"
+  now <- getTime
+  let classShares = V2.InstrumentId with admin = registrar; id = "class-1"
+      pricing = ClassPricing with classId = "class-1"
+      until = addRelTime now (hours 1)
+  depositCid <- submit (actAs [registrar, usdCustodian]) do
+    createCmd Q.ReferenceQueuedDepositVault with
+      vaultId = "class-usd"; vaultRegistrar = registrar; custodian = basicAccount usdCustodian
+      underlyingInstrument = V2.InstrumentId with admin = usd.admin; id = "USD"
+      shareInstrument = classShares; depositFeeBps = 0; redeemFeeBps = 0; executors = [venue]
+      settlementDeadlineWindow = QD.window; paused = False; minRequest = None; terms = QD.openTerms
+      underlyingTransferFactory = toInterfaceContractId usd.rulesCid
+      underlyingFactories = QD.factoriesOf usd; shareFactories = QD.factoriesOf shares
+      pricing; priceLimits = generousLimits
+  depositPrice <- submit (actAs [registrar, usdCustodian]) do
+    createCmd (firstPrice "class-usd" registrar usdCustodian [venue] 0.0 0.0 None now until)
+  redeemCid <- submit (actAs [registrar, cadCustodian]) do
+    createCmd R.ReferenceQueuedRedeemVault with
+      vaultId = "class-cad"; vaultRegistrar = registrar; custodian = basicAccount cadCustodian
+      underlyingInstrument = V2.InstrumentId with admin = cad.admin; id = "USD"
+      shareInstrument = classShares; depositFeeBps = 0; redeemFeeBps = 0; depositCap = None; executors = [venue]
+      settlementDeadlineWindow = QR.window; paused = False; minRequest = None; terms = QR.openTerms
+      underlyingTransferFactory = toInterfaceContractId cad.rulesCid
+      underlyingFactories = QR.factoriesOf cad; shareFactories = QR.factoriesOf shares
+      pricing; priceLimits = generousLimits; fillOrder = "discretionary"
+  redeemPrice <- submit (actAs [registrar, cadCustodian]) do
+    createCmd (firstPrice "class-cad" registrar cadCustodian [venue] 0.0 0.0 None now until)
+  classCid <- submit (actAs [registrar, usdCustodian, cadCustodian]) do
+    createCmd ShareClass with
+      classId = "class-1"; vaultRegistrar = registrar; custodianOwners = [usdCustodian, cadCustodian]
+      members = ["class-usd", "class-cad"]; oracle; maxAge = days 1
+  pure QueuedClass with
+    usd = QD.Env with
+      usd; shares; registrar; custodian = usdCustodian; venue; alice
+      vaultCid = depositCid; priceCid = depositPrice; vaultId = "class-usd"; fillFeeBps = None
+    cad = QR.Env with
+      usd = cad; shares; registrar; custodian = cadCustodian; venue; alice
+      vaultCid = redeemCid; priceCid = redeemPrice; vaultId = "class-cad"; shareId = "class-1"; fillFeeBps = None
+    oracle; classCid
+
+-- | One share at a dollar, or a dollar twenty-five in the second registry's instrument.
+rates : [(Text, Decimal)]
+rates = [("class-usd", 1.0), ("class-cad", 1.25)]
+
+valuedNow : QueuedClass -> [(Text, Decimal)] -> Text -> Script (ContractId ClassValuation)
+valuedNow c pricesPerShare attestationId = do
+  now <- getTime
+  submit c.oracle do
+    createCmd ClassValuation with
+      oracle = c.oracle; vaultRegistrar = c.usd.registrar; classId = "class-1"; pricesPerShare; effectiveAt = now; attestationId
+
+openOn : QueuedClass -> ContractId ShareClass -> [ClosedMember] -> ContractId ClassValuation -> Script (Either SubmitError [ContractId ReferencePrice])
+openOn c classCid closed valuationCid = do
+  flows <- query @PeriodFlow c.usd.registrar
+  now <- getTime
+  trySubmit c.usd.registrar do
+    exerciseCmd classCid ShareClass_Open with
+      closed; flowCids = map fst flows; valuationCid; validUntil = addRelTime now (hours 1)
+
+-- | Ends both members' periods and opens the class's next, with the redemption member's allotments given.
+rollClass : QueuedClass -> [(Int, Decimal)] -> Text -> Script QueuedClass
+rollClass c allotments attestationId = do
+  usd <- QD.current c.usd
+  cad <- QR.current c.cad
+  Some p <- queryContractId c.usd.registrar usd.priceCid
+  t <- getTime
+  when (t < p.validUntil) (setTime p.validUntil)
+  v <- valuedNow c rates attestationId
+  closedUsd <- QD.closeQueued usd
+  closedCad <- QR.closeQueued cad
+  opened <- openOn c c.classCid [QueuedDepositMember closedUsd, QueuedRedeemMember with closedCid = closedCad; allotments] v
+  case opened of
+    Right [usdPrice, cadPrice] -> pure c with usd = (usd with priceCid = usdPrice); cad = (cad with priceCid = cadPrice)
+    other -> abort ("the class did not open: " <> show other)
+
+-- | A deposit queued in one member and a redemption of its shares queued in another fill at the class's prices.
+queuedMembersFillAtOneValuation : Script ()
+queuedMembersFillAtOneValuation = script do
+  c0 <- setupQueuedClass
+  (_, deposit) <- QD.queueRequest c0.usd c0.usd.alice "in" 100.0
+  c1 <- rollClass c0 [] "nav-1"
+  Right _ <- QD.fulfilNow c1.usd c1.usd.venue [deposit]
+  issued <- QR.unlocked c1.cad (QR.sharesId c1.cad) c1.cad.alice
+  issued === 100.0
+
+  (_, redemption) <- QR.queueRequest c1.cad c1.cad.alice "out" 100.0
+  _ <- QR.holdingOf c1.cad.custodian c1.cad.usd.admin (QR.usdId c1.cad) 125.0
+  c2 <- rollClass c1 [(2, 1.0)] "nav-2"
+  Some usdPrice <- queryContractId c2.usd.registrar c2.usd.priceCid
+  Some cadPrice <- queryContractId c2.usd.registrar c2.cad.priceCid
+  (usdPrice.totalShares, cadPrice.totalShares) === (100.0, 100.0)
+  (usdPrice.totalAssets, cadPrice.totalAssets) === (100.0, 125.0)
+
+  Right _ <- QR.fulfilNow c2.cad c2.cad.venue [redemption]
+  -- A dollar's worth per share, less a unit of rounding in the vault's favour.
+  paid <- QR.unlocked c2.cad (QR.usdId c2.cad) c2.cad.alice
+  paid === 124.9999999999
+  left <- QR.unlocked c2.cad (QR.sharesId c2.cad) c2.cad.alice
+  left === 0.0
+
+-- | A deposit filled a period late is priced from the struck price the class recorded for the member.
+aLateQueuedFillUsesTheClassStruckPrice : Script ()
+aLateQueuedFillUsesTheClassStruckPrice = script do
+  c0 <- setupQueuedClass
+  (_, deposit) <- QD.queueRequest c0.usd c0.usd.alice "in" 100.0
+  c1 <- rollClass c0 [] "nav-1"
+  c2 <- rollClass c1 [] "nav-2"
+  Right _ <- QD.fulfilNow c2.usd c2.usd.venue [deposit]
+  issued <- QR.unlocked c2.cad (QR.sharesId c2.cad) c2.cad.alice
+  issued === 100.0
+
+-- | A closed queued period opens once, whichever kind of member it is.
+closedQueuedPeriodsOpenOnce : Script ()
+closedQueuedPeriodsOpenOnce = script do
+  c <- setupQueuedClass
+  let registrar = c.usd.registrar
+      alone member custodian = submit (actAs [registrar, custodian]) do
+        createCmd ShareClass with
+          classId = "class-1"; vaultRegistrar = registrar; custodianOwners = [custodian]
+          members = [member]; oracle = c.oracle; maxAge = days 1
+      twice classCid closed = do
+        Right _ <- openOn c classCid closed =<< valuedNow c rates "nav-1"
+        again <- openOn c classCid closed =<< valuedNow c rates "nav-2"
+        case again of
+          Left _ -> pure ()
+          Right _ -> abort ("a closed period opened twice: " <> show closed)
+  usdAlone <- alone "class-usd" c.usd.custodian
+  closedUsd <- QD.closeQueued c.usd
+  twice usdAlone [QueuedDepositMember closedUsd]
+  cadAlone <- alone "class-cad" c.cad.custodian
+  closedCad <- QR.closeQueued c.cad
+  twice cadAlone [QueuedRedeemMember with closedCid = closedCad; allotments = []]

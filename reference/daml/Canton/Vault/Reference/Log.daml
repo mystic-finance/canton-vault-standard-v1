@@ -4,7 +4,7 @@ module Canton.Vault.Reference.Log where
 import DA.Foldable (forA_)
 import DA.List (dedup)
 
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.EventLog.V1
 
 import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.HoldingV2 qualified as V2

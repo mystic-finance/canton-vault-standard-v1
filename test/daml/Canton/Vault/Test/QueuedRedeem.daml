@@ -2,7 +2,7 @@
 module Canton.Vault.Test.QueuedRedeem where
 
 import DA.Assert ((===))
-import DA.Action (void)
+import DA.Action (void, when)
 import DA.Foldable (forA_)
 import DA.List (head)
 import DA.Optional (fromSome, optionalToList)
@@ -10,15 +10,16 @@ import DA.TextMap qualified as TextMap
 import DA.Time (RelTime, addRelTime, days, hours, microseconds, seconds)
 import Daml.Script
 
-import Canton.Vault.V1
-import Canton.Vault.AsyncRedeem.V1
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.V1
+import Canton.Api.Vault.AsyncRedeem.V1
+import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Reference.Log (VaultLog)
 import Canton.Vault.Reference.Math (sharesToAssets, deductFeeBps)
 import Canton.Vault.Reference.QueuedRedeem qualified as R
 import Canton.Vault.Reference.Queue qualified as R
-import Canton.Vault.Reference.V1 (PeriodFlow(..), PriceEvidence(..), PriceLimits(..), Pricing(..), shareHoldingsKey, underlyingHoldingsKey)
+import Canton.Vault.Reference.V1 (PeriodFlow(..), PriceEvidence(..), PriceLimits(..), Pricing(..), ReferencePrice(..), shareHoldingsKey, underlyingHoldingsKey)
 import Canton.Vault.Test.CrossAdminSettlement (Registry(..), setupTokenRegistry, tokenArgs, lockedTokens)
+import Canton.Vault.Test.Prices
 import Canton.Vault.Test.QueueSupport
 import Canton.Vault.Test.Reports
 
@@ -41,7 +42,12 @@ data Env = Env with
   venue : Party
   alice : Party
   vaultCid : ContractId R.ReferenceQueuedRedeemVault
+  priceCid : ContractId ReferencePrice
   vaultId : Text
+  shareId : Text
+    -- ^ The id of the shares the vault issues: its own, or its share class's.
+  fillFeeBps : Optional Int
+    -- ^ The fee each fill names, for a vault that charges by rule.
 
 window : RelTime
 window = days 1
@@ -59,7 +65,19 @@ holdingOf owner admin instrumentId amount = submit (actAs [owner, admin]) do
 
 -- | A vault holding 100 USD in two pool holdings, 60 and 40, with Alice holding all 100 shares.
 setupWithFee : Int -> Script Env
-setupWithFee redeemFeeBps = do
+setupWithFee redeemFeeBps = setupFull redeemFeeBps None
+
+-- | The vault, refusing redemption requests below the minimum given.
+setupFull : Int -> Optional Decimal -> Script Env
+setupFull redeemFeeBps minRequest = setupTerms 0 redeemFeeBps minRequest openTerms
+
+-- | Terms that charge the view's fee at the fill and take a requester's earlier deadline.
+openTerms : R.RequestTerms
+openTerms = R.RequestTerms with feeByRule = False; requesterDeadline = True
+
+-- | The vault with the deposit and redemption fees, minimum and request terms given.
+setupTerms : Int -> Int -> Optional Decimal -> R.RequestTerms -> Script Env
+setupTerms depositFeeBps redeemFeeBps minRequest terms = do
   usd <- setupTokenRegistry "usdAdmin"
   shares <- setupTokenRegistry "registrar"
   let registrar = shares.admin
@@ -75,26 +93,25 @@ setupWithFee redeemFeeBps = do
       custodian = basicAccount custodian
       underlyingInstrument = V2.InstrumentId with admin = usd.admin; id = "USD"
       shareInstrument = V2.InstrumentId with admin = registrar; id = vaultId
-      totalShares = 100.0
-      totalAssets = 100.0
-      accrual = None
-      depositFeeBps = 0
+      depositFeeBps
       redeemFeeBps
-      rateValidFrom = now
-      rateValidUntil = addRelTime now (hours 1)
-      epoch = 1
       depositCap = None
       executors = [venue]
       settlementDeadlineWindow = window
       paused = False
+      minRequest
+      terms
       underlyingTransferFactory = toInterfaceContractId usd.rulesCid
       underlyingFactories = factoriesOf usd
       shareFactories = factoriesOf shares
       pricing = PoolPricing
       priceLimits = generousLimits
-      allotments = []
       fillOrder = "discretionary"
-  let env = Env with usd; shares; registrar; custodian; venue; alice; vaultCid; vaultId
+  priceCid <- submit (actAs [registrar, custodian]) do
+    createCmd (firstPrice vaultId registrar custodian [venue] 100.0 100.0 None now (addRelTime now (hours 1)))
+  let env = Env with
+        usd; shares; registrar; custodian; venue; alice; vaultCid; priceCid; vaultId; shareId = vaultId
+        fillFeeBps = if terms.feeByRule then Some redeemFeeBps else None
   _ <- holdingOf custodian usd.admin (usdId env) 60.0
   _ <- holdingOf custodian usd.admin (usdId env) 40.0
   _ <- holdingOf alice registrar (sharesId env) 100.0
@@ -105,7 +122,7 @@ setup = setupWithFee 0
 
 usdId, sharesId : Env -> V2.InstrumentId
 usdId env = V2.InstrumentId with admin = env.usd.admin; id = "USD"
-sharesId env = V2.InstrumentId with admin = env.registrar; id = env.vaultId
+sharesId env = V2.InstrumentId with admin = env.registrar; id = env.shareId
 
 settlementOf : Env -> V2.SettlementInfo
 settlementOf env = V2.SettlementInfo with
@@ -176,25 +193,44 @@ receiptWith env party settlement change = do
 receipt : Env -> Party -> Script (ContractId V2.Allocation)
 receipt env party = receiptWith env party (settlementOf env) identity
 
--- | The vault as it stands, found by its id since every roll replaces the contract.
+-- | The vault and its live price as they stand, found by the vault's id since settings and rolls replace them.
 current : Env -> Script Env
 current env = do
   vaults <- query @R.ReferenceQueuedRedeemVault env.registrar
-  case [cid | (cid, v) <- vaults, v.vaultId == env.vaultId] of
-    cid :: _ -> pure env with vaultCid = cid
-    [] -> pure env
+  prices <- query @ReferencePrice env.registrar
+  let vaultCid = case [cid | (cid, v) <- vaults, v.vaultId == env.vaultId] of
+        cid :: _ -> cid
+        [] -> env.vaultCid
+      priceCid = case [cid | (cid, p) <- prices, p.vaultId == env.vaultId] of
+        cid :: _ -> cid
+        [] -> env.priceCid
+  pure env with vaultCid; priceCid
 
 vaultDisclosure : Env -> Script Disclosure
 vaultDisclosure env = do
   now <- current env
   fromSome <$> queryDisclosure env.registrar now.vaultCid
 
+priceDisclosure : Env -> Script Disclosure
+priceDisclosure env = do
+  now <- current env
+  fromSome <$> queryDisclosure env.registrar now.priceCid
+
+-- | A wallet's request times: now, and the live period's end or, once it has ended, an hour from now.
+walletTimes : Env -> Script (Time, Time)
+walletTimes env = do
+  t <- getTime
+  now <- current env
+  live <- queryContractId env.registrar now.priceCid
+  pure (t, optional (addRelTime t (hours 1)) (\p -> if p.validUntil > t then p.validUntil else addRelTime t (hours 1)) live)
+
 -- | A request on the party's behalf, naming its terms; the vault publishes the allocations it needs.
-requestCmd : Env -> Party -> Text -> Decimal -> Party -> Optional Decimal -> Commands RequestId
-requestCmd env party label shares receiver minAssetsOut =
+requestCmd : Env -> Party -> Text -> Decimal -> Party -> Optional Decimal -> (Time, Time) -> Commands RequestId
+requestCmd env party label shares receiver minAssetsOut (requestedAt, requestedBefore) =
   (.requestId) <$> exerciseCmd (toInterfaceContractId env.vaultCid : ContractId VaultAsyncRedeem) Vault_RequestRedeem with
     owner = basicAccount party
     label; shares; receiver = basicAccount receiver; minAssetsOut
+    requestedAt; requestedBefore; deadline = None
     actors = [party]
     extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
 
@@ -202,7 +238,8 @@ requestTerms : Env -> Party -> Text -> Decimal -> Party -> Optional Decimal -> S
 requestTerms env party label shares receiver minAssetsOut = do
   now <- current env
   vd <- vaultDisclosure now
-  trySubmit (actAs party <> discloseMany [vd]) (requestCmd now party label shares receiver minAssetsOut)
+  times <- walletTimes now
+  trySubmit (actAs party <> discloseMany [vd]) (requestCmd now party label shares receiver minAssetsOut times)
 
 -- | The allocation request the vault published for the party's request under the label.
 published : Env -> Party -> Text -> Script (ContractId R.RequestAllocations, R.RequestAllocations)
@@ -257,25 +294,37 @@ requestFor env party receiver label shares minAssetsOut = do
 queueRequest : Env -> Party -> Text -> Decimal -> Script (RequestId, Req)
 queueRequest env party label shares = requestFor env party party label shares None
 
+-- | A batch id for the requests, settled now.
+batchFor : Env -> [Req] -> Script Text
+batchFor env requests = do
+  t <- getTime
+  names <- forA requests $ \r -> optional "?" (\q -> partyToText q.owner <> "/" <> q.label) <$> queryContractId env.registrar r.requestCid
+  pure (batchId t names)
+
 pricesOf : Env -> Script [ContractId R.PeriodPrice]
 pricesOf env = do
   prices <- query @R.PeriodPrice env.registrar
   pure [cid | (cid, p) <- prices, p.vaultId == env.vaultId]
 
+-- | Closes the period at its end, as its price says, and opens the next.
 nextPeriod : Env -> Script Env
 nextPeriod env = do
   now <- current env
+  live <- queryContractId env.registrar now.priceCid
+  t <- getTime
+  forA_ live $ \p -> when (t < p.validUntil) (setTime (addRelTime p.validUntil (seconds (-1))))
   closeQueued now >>= openQueued now
 
--- | The vault ready to fill the requests: rolled on if any was made in the period now open.
+-- | The vault ready to fill the requests: rolled on if the live price opened before any of their `requestedBefore`.
 readyToFill : Env -> [Req] -> Script Env
 readyToFill env requests = do
-  vaults <- query @R.ReferenceQueuedRedeemVault env.registrar
-  case [(cid, v) | (cid, v) <- vaults, v.vaultId == env.vaultId] of
-    [] -> pure env
-    (cid, v) :: _ -> do
-      epochs <- forA requests $ \r -> fmap (.epoch) <$> queryContractId env.registrar r.requestCid
-      if any (>= Some v.epoch) epochs then nextPeriod (env with vaultCid = cid) else pure env with vaultCid = cid
+  now <- current env
+  live <- queryContractId env.registrar now.priceCid
+  case live of
+    None -> pure now
+    Some p -> do
+      befores <- forA requests $ \r -> fmap (.requestedBefore) <$> queryContractId env.registrar r.requestCid
+      if any (> Some p.validFrom) befores then nextPeriod now else pure now
 
 -- | The executors fulfil the requests in the period now open, naming the custodian's pool in the order given.
 fulfilWithNowTree : Env -> Party -> [ContractId Token] -> [Req] -> Script (Either SubmitError TransactionTree)
@@ -293,12 +342,16 @@ fulfilPricedTree env party pool requests prices = do
   locked <- lockedTokens env.shares (map (.shareAllocation) requests)
   poolDs <- forA pool $ \cid -> fromSome <$> queryDisclosure env.custodian cid
   vd <- queryDisclosure env.registrar now.vaultCid
+  batch <- batchFor env requests
   trySubmitTree (actAs party <> discloseMany (optionalToList vd <> [env.usd.disclosure, env.shares.disclosure] <> locked <> poolDs)) do
     exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_Fulfil with
+      priceCid = toInterfaceContractId now.priceCid
+      batch
       requestCids = map (.requestCid) requests
       priceCids = prices
       poolHoldingCids = map toInterfaceContractId pool
       heldHoldingCids = []
+      feeBps = env.fillFeeBps
       underlyingExtraArgs = tokenArgs env.usd
       shareExtraArgs = tokenArgs env.shares
 
@@ -323,7 +376,7 @@ fulfilAs env party requests = do
 
 -- | What a transaction reported about queued requests.
 reported : TransactionTree -> [VaultEvent]
-reported tree = map (.event) (vaultReports tree)
+reported tree = map (unbatched . (.event)) (vaultReports tree)
 
 -- | Reads what is still queued, as a party able to see the escrow.
 template PendingRedeemProbe
@@ -402,16 +455,18 @@ template MaxDepositProbe
     choice Probe_MaxDeposit : Decimal
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         party : Party
       controller caller
       do
         vault <- fetch vaultCid
-        maxDeposit vault (basicAccount party) (ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata)
+        maxDeposit vault priceCid (basicAccount party) (ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata)
 
 maxDepositOf : Env -> Script Decimal
 maxDepositOf env = submit env.registrar do
   createAndExerciseCmd (MaxDepositProbe with caller = env.registrar) Probe_MaxDeposit with
     vaultCid = toInterfaceContractId env.vaultCid
+    priceCid = toInterfaceContractId env.priceCid
     party = env.alice
 
 supply : Env -> Script Decimal
@@ -422,19 +477,19 @@ supply env = do
 -- Requests and fulfilment
 ---------------------------
 
--- | Periods count from 1, so no request takes the id `0`.
+-- | Periods count from 1.
 periodsCountFromOne : Script ()
 periodsCountFromOne = script do
   env <- setup
-  Some v <- queryContractId env.registrar env.vaultCid
-  v.epoch === 1
-  failsWith "Template precondition violated" =<< trySubmit (actAs [env.registrar, env.custodian]) (createCmd v with epoch = 0)
+  Some p <- queryContractId env.registrar env.priceCid
+  p.epoch === 1
+  failsWith "Template precondition violated" =<< trySubmit (actAs [env.registrar, env.custodian]) (createCmd p with epoch = 0)
 
 requestThenFulfil : Script ()
 requestThenFulfil = script do
   env <- setup
   (rid, req) <- queueRequest env env.alice "r1" 40.0
-  rid === 1
+  rid === 0
   pending env rid env.alice [req.requestCid] >>= (=== 40.0)
   Right () <- fulfilAs env env.venue [req]
   unlocked env (usdId env) env.alice >>= (=== 40.0)
@@ -448,9 +503,9 @@ requestsAggregateUnderOneId = script do
   env <- setup
   (r1, a) <- queueRequest env env.alice "r1" 30.0
   (r2, b) <- queueRequest env env.alice "r2" 20.0
-  r1 === r2
-  pending env 1 env.alice [a.requestCid, b.requestCid] >>= (=== 50.0)
-  pending env 2 env.alice [a.requestCid, b.requestCid] >>= (=== 0.0)
+  (r1, r2) === (0, 0)
+  pending env 0 env.alice [a.requestCid, b.requestCid] >>= (=== 50.0)
+  pending env 1 env.alice [a.requestCid, b.requestCid] >>= (=== 0.0)
   Right () <- fulfilAs env env.venue [a, b]
   unlocked env (usdId env) env.alice >>= (=== 50.0)
 
@@ -496,7 +551,9 @@ requestIsRecordedAndItsFulfilmentReported = script do
   ready <- readyToFill env [req]
   Right tree <- fulfilNowTree ready env.venue [req]
   query @R.QueuedRedeemRequest env.alice >>= (=== []) . map snd
-  reported tree === [Withdrew with assets = 40.0; shares = 40.0; fromRequest = Some (RequestRef 1 "r1")]
+  reported tree === [Withdrew with
+    assets = 40.0; shares = 40.0; fee = 0.0; priceShares = 100.0000000001; priceAssets = 100.0000000001
+    fromRequest = Some (RequestRef 0 "r1"); batch = None]
   map (.observers) (vaultReports tree) === [[env.alice, env.venue]]
   query @VaultLog env.registrar >>= (=== []) . map snd
 
@@ -549,9 +606,10 @@ instantRedemptionIsRefused = script do
         context = (tokenArgs env.usd).context with
           values = TextMap.union (TextMap.fromList [(underlyingHoldingsKey, ids pool), (shareHoldingsKey, ids shares)])
             (tokenArgs env.usd).context.values
-  submitMustFail (actAs env.alice <> discloseMany ([vd, env.usd.disclosure] <> poolDs)) do
+  pd <- priceDisclosure env
+  submitMustFail (actAs env.alice <> discloseMany ([vd, pd, env.usd.disclosure] <> poolDs)) do
     exerciseCmd (toInterfaceContractId env.vaultCid : ContractId Vault) Vault_Redeem with
-      shares = 10.0; owner = basicAccount env.alice; receiver = basicAccount env.alice; minAssetsOut = None
+      priceCid = toInterfaceContractId env.priceCid; shares = 10.0; owner = basicAccount env.alice; receiver = basicAccount env.alice; minAssetsOut = None
       actors = [env.alice]; extraArgs = args
 
 -- | A queued direction has no instant path: its max methods are zero and its previews fail, while deposits still quote.
@@ -567,7 +625,7 @@ queuedRedemptionsHaveNoInstantPath = script do
           values = TextMap.union (TextMap.fromList [(underlyingHoldingsKey, ids pool), (shareHoldingsKey, ids shares)])
             (tokenArgs env.usd).context.values
       call method amount = createAndExerciseCmd (PathProbe with caller = env.registrar) Probe_Path with
-        vaultCid = toInterfaceContractId env.vaultCid; method; amount; party = env.alice; extraArgs = args
+        vaultCid = toInterfaceContractId env.vaultCid; priceCid = toInterfaceContractId env.priceCid; method; amount; party = env.alice; extraArgs = args
       reads method amount = submit (actAs env.registrar <> discloseMany poolDs) (call method amount)
       refused method = failsWith "redemptions are queued" =<< trySubmit (actAs env.registrar <> discloseMany poolDs) (call method 10.0)
   reads "previewDeposit" 10.0 >>= \s -> assertMsg "deposits still quote" (s > 0.0)
@@ -582,17 +640,34 @@ requestByAStrangerIsRefused = script do
   env <- setup
   carol <- allocateParty "carol"
   vd <- vaultDisclosure env
+  (requestedAt, requestedBefore) <- walletTimes env
   submitMustFail (actAs carol <> discloseMany [vd]) do
     exerciseCmd (toInterfaceContractId env.vaultCid : ContractId VaultAsyncRedeem) Vault_RequestRedeem with
       owner = basicAccount env.alice
       label = "r1"; shares = 40.0; receiver = basicAccount env.alice; minAssetsOut = None
+      requestedAt; requestedBefore; deadline = None
       actors = [carol]; extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
 
-requestAfterThePeriodEndsIsRefused : Script ()
-requestAfterThePeriodEndsIsRefused = script do
+-- | A request reads no price, so one made after the price's period ends is taken, to be priced at a later one.
+aRequestAfterThePeriodEndsIsTaken : Script ()
+aRequestAfterThePeriodEndsIsTaken = script do
   env <- setup
   passTime (hours 2)
-  failsWith "rate period is still open" =<< requestTerms env env.alice "r1" 40.0 env.alice None
+  Right _ <- requestTerms env env.alice "r1" 40.0 env.alice None
+  pure ()
+
+-- | A request made at its `requestedBefore`, or naming a `requestedAt` still to come, is refused.
+aRequestOutsideItsTimesIsRefused : Script ()
+aRequestOutsideItsTimesIsRefused = script do
+  env <- setup
+  vd <- vaultDisclosure env
+  now <- getTime
+  failsWith "the request is made before its requestedBefore" =<< trySubmit (actAs env.alice <> discloseMany [vd])
+    (requestCmd env env.alice "late" 10.0 env.alice None (now, now))
+  failsWith "the request's requestedAt is not after the ledger time" =<< trySubmit (actAs env.alice <> discloseMany [vd])
+    (requestCmd env env.alice "early" 10.0 env.alice None (addRelTime now (seconds 1), addRelTime now (hours 1)))
+  Right _ <- trySubmit (actAs env.alice <> discloseMany [vd]) (requestCmd env env.alice "on time" 10.0 env.alice None (now, addRelTime now (seconds 1)))
+  pure ()
 
 fulfilmentByAnotherPartyIsRefused : Script ()
 fulfilmentByAnotherPartyIsRefused = script do
@@ -681,8 +756,10 @@ pauseStopsDepositsNotRedemptions = script do
   paused <- setPaused env True
   maxDepositOf paused >>= (=== 0.0)
   vd <- vaultDisclosure paused
-  failsWith "vault is not paused" =<< trySubmit (actAs env.alice <> discloseMany [vd]) do
+  pd <- priceDisclosure paused
+  failsWith "vault is not paused" =<< trySubmit (actAs env.alice <> discloseMany [vd, pd]) do
     exerciseCmd (toInterfaceContractId paused.vaultCid : ContractId Vault) Vault_Deposit with
+      priceCid = toInterfaceContractId paused.priceCid
       sender = basicAccount env.alice
       assets = 10.0; receiver = basicAccount env.alice; minSharesOut = None; actors = [env.alice]
       extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
@@ -697,7 +774,7 @@ closeQueued : Env -> Script (ContractId R.ClosedQueuedRedeemPeriod)
 closeQueued env = do
   now <- current env
   passTime (seconds 1)
-  submit env.registrar (exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_ClosePeriod)
+  submit env.registrar (exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_ClosePeriod with priceCid = now.priceCid)
 
 -- | Opens the next period from the closed one's flows and the custodian's USD.
 openQueued : Env -> ContractId R.ClosedQueuedRedeemPeriod -> Script Env
@@ -705,23 +782,24 @@ openQueued env closed = do
   flows <- query @PeriodFlow env.registrar
   pool <- heldBy env (usdId env) env.custodian
   now <- getTime
-  vaultCid <- submit (actAs env.registrar <> readAs env.custodian) do
+  priceCid <- submit (actAs env.registrar <> readAs env.custodian) do
     exerciseCmd closed R.ClosedQueuedRedeemPeriod_Open with
       flowCids = [cid | (cid, flow) <- flows, flow.vaultId == env.vaultId]
       evidence = PoolHoldings (map (toInterfaceContractId . fst) pool)
       validUntil = addRelTime now (hours 1)
       allotments = []
-  pure env with vaultCid
+  pure env with priceCid
 
--- | Nothing lands in a closed period: neither a new request nor a fulfilment.
-closedPeriodRefusesRequestsAndFulfilment : Script ()
-closedPeriodRefusesRequestsAndFulfilment = script do
+-- | A closed period fills nothing, but the vault still takes requests, which read no price.
+closedPeriodTakesRequestsButFillsNothing : Script ()
+closedPeriodTakesRequestsButFillsNothing = script do
   env <- setup
   (_, req) <- queueRequest env env.alice "r1" 40.0
   vd <- vaultDisclosure env
   _ <- closeQueued env
-  submitMustFail (actAs env.alice <> discloseMany [vd]) (requestCmd env env.alice "r2" 10.0 env.alice None)
-  Left _ <- fulfilAs env env.venue [req]
+  failsWith "NotActive" =<< fulfilNow env env.venue [req]
+  now <- getTime
+  Right _ <- trySubmit (actAs env.alice <> discloseMany [vd]) (requestCmd env env.alice "r2" 10.0 env.alice None (now, addRelTime now (hours 1)))
   pure ()
 
 -- | The next period counts the shares burned and the underlying paid in the closed one.
@@ -732,9 +810,9 @@ nextPeriodCountsFulfilments = script do
   Right () <- fulfilAs env env.venue [req]
   closed <- closeQueued env
   next <- openQueued env closed
-  Some vault <- queryContractId env.registrar next.vaultCid
-  vault.totalShares === 60.0
-  vault.totalAssets === 60.0
+  Some price <- queryContractId env.registrar next.priceCid
+  price.totalShares === 60.0
+  price.totalAssets === 60.0
 
 -- | A close can be undone: the vault comes back as it was, taking requests and fulfilments as before.
 reopenRestoresTheQueuedVault : Script ()
@@ -743,7 +821,7 @@ reopenRestoresTheQueuedVault = script do
   (_, first) <- queueRequest env env.alice "r1" 30.0
   closed <- closeQueued env
   reopened <- submit env.registrar (exerciseCmd closed R.ClosedQueuedRedeemPeriod_Reopen)
-  let env' = env with vaultCid = reopened
+  let env' = env with priceCid = reopened
   (_, second) <- queueRequest env' env.alice "r2" 20.0
   Right () <- fulfilAs env' env.venue [first, second]
   unlocked env (usdId env) env.alice >>= (=== 50.0)
@@ -844,10 +922,12 @@ providerAccountReceiverIsPaid = script do
   bank <- allocateParty "bank"
   (account, args, cfgD) <- providerAccount env.usd env.alice bank
   vd <- vaultDisclosure env
+  times <- walletTimes env
   _ <- submit (actAs env.alice <> discloseMany [vd]) do
     exerciseCmd (toInterfaceContractId env.vaultCid : ContractId VaultAsyncRedeem) Vault_RequestRedeem with
       owner = basicAccount env.alice
       label = "r1"; shares = 40.0; receiver = account; minAssetsOut = None
+      requestedAt = fst times; requestedBefore = snd times; deadline = None
       actors = [env.alice]; extraArgs = ExtraArgs with context = emptyChoiceContext; meta = accountToMeta "receiver" account emptyMetadata
   (cid, r) <- published env env.alice "r1"
   escrowed <- escrowAsRequested env r
@@ -860,9 +940,9 @@ providerAccountReceiverIsPaid = script do
   poolDs <- forA pool $ \cid -> fromSome <$> queryDisclosure env.custodian cid
   Right () <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked <> poolDs)) do
     exerciseCmd next.vaultCid R.ReferenceQueuedRedeemVault_Fulfil with
-      requestCids = [req.requestCid]; priceCids = []
+      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []
       poolHoldingCids = map toInterfaceContractId pool
-      heldHoldingCids = []
+      heldHoldingCids = []; feeBps = None
       underlyingExtraArgs = args; shareExtraArgs = tokenArgs env.shares
   held <- query @Token env.alice
   sum [h.holding.amount | (_, h) <- held, h.holding.account == account, h.holding.instrumentId == usdId env] === 40.0
@@ -876,10 +956,12 @@ providerAccountSharesAreRedeemed = script do
   held <- submit (actAs [env.alice, bank, env.registrar]) do
     createCmd Token with holding = V2.HoldingView with account; instrumentId = sharesId env; amount = 40.0; lock = None; meta = emptyMetadata
   vd <- vaultDisclosure env
+  times <- walletTimes env
   _ <- submit (actAs [env.alice, bank] <> discloseMany [vd]) do
     exerciseCmd (toInterfaceContractId env.vaultCid : ContractId VaultAsyncRedeem) Vault_RequestRedeem with
       owner = account
       label = "r1"; shares = 40.0; receiver = basicAccount env.alice; minAssetsOut = None
+      requestedAt = fst times; requestedBefore = snd times; deadline = None
       actors = [env.alice, bank]; extraArgs = ExtraArgs with context = emptyChoiceContext; meta = accountToMeta "sender" account emptyMetadata
   (cid, r) <- published env env.alice "r1"
   escrowed <- allocateApproved env.shares env.alice bank args cfgD r.escrow r.settlement [toInterfaceContractId held]
@@ -892,9 +974,9 @@ providerAccountSharesAreRedeemed = script do
   poolDs <- forA pool $ \cid -> fromSome <$> queryDisclosure env.custodian cid
   Right () <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked <> poolDs)) do
     exerciseCmd next.vaultCid R.ReferenceQueuedRedeemVault_Fulfil with
-      requestCids = [req.requestCid]; priceCids = []
+      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []
       poolHoldingCids = map toInterfaceContractId pool
-      heldHoldingCids = []
+      heldHoldingCids = []; feeBps = None
       underlyingExtraArgs = tokenArgs env.usd; shareExtraArgs = args
   unlocked env (usdId env) env.alice >>= (=== 40.0)
   left <- query @Token env.alice
@@ -916,17 +998,20 @@ executorCannotForgeARequest = script do
       vaultId = env.vaultId; vaultRegistrar = env.registrar; executors = [env.venue]
       owner = env.alice; sender = basicAccount env.alice; receiverAccount = basicAccount bob; receiver = bob; label = "r1"; shares = 40.0; anchor = coerceContractId req.requestCid
       shareAllocation = req.shareAllocation; underlyingAllocation = bobs
-      expiresAt = forgedAt; epoch = 1; minAssetsOut = None; filledIn = None
+      expiresAt = forgedAt; requestedBefore = forgedAt; minAssetsOut = None; filledIn = None; feeCapBps = 0
 
 -- | A copy of the vault under another id and its own custodian holding 100 USD, with Alice holding 100 of its shares.
 anotherVault : Env -> Text -> Script Env
 anotherVault env vaultId = do
   now <- current env
   Some vault <- queryContractId env.registrar now.vaultCid
+  Some price <- queryContractId env.registrar now.priceCid
   custodian <- allocateParty "otherCustodian"
   vaultCid <- submit (actAs [env.registrar, custodian]) do
     createCmd vault with vaultId; custodian = basicAccount custodian; shareInstrument = vault.shareInstrument with id = vaultId
-  let other = env with vaultCid; vaultId; custodian
+  priceCid <- submit (actAs [env.registrar, custodian]) do
+    createCmd price with vaultId; custodianOwners = [custodian]
+  let other = env with vaultCid; priceCid; vaultId; custodian; shareId = vaultId
   _ <- holdingOf custodian env.usd.admin (usdId env) 100.0
   _ <- holdingOf env.alice env.registrar (sharesId other) 100.0
   pure other
@@ -963,14 +1048,13 @@ ownerAndExecutorsArchiveRequests = script do
   submit env.venue (exerciseCmd r2.requestCid R.QueuedRedeemRequest_Archive with actor = env.venue)
   query @R.QueuedRedeemRequest env.alice >>= (=== []) . map snd
 
--- | Once the vault has moved past the request's period, whose price may now be struck, the owner can no longer
--- cancel it, by the vault or directly; the executors still can drop it.
-ownerCancelsOnlyWhileThePeriodIsOpen : Script ()
-ownerCancelsOnlyWhileThePeriodIsOpen = script do
+-- | From its `requestedBefore` the owner can't cancel a request any way, though the executors can drop it.
+ownerCancelsOnlyBeforeItsRequestedBefore : Script ()
+ownerCancelsOnlyBeforeItsRequestedBefore = script do
   env <- setup
   (_, req) <- queueRequest env env.alice "r1" 40.0
   rolled <- nextPeriod env
-  failsWith "a request is cancelled only in the period it was made in" =<< cancelTreeAs rolled env.alice req
+  failsWith "a request is cancelled only before its requestedBefore" =<< cancelTreeAs rolled env.alice req
   failsWith "an executor drops a request" =<< trySubmit env.alice (exerciseCmd req.requestCid R.QueuedRedeemRequest_Archive with actor = env.alice)
   Right _ <- trySubmit env.venue (exerciseCmd req.requestCid R.QueuedRedeemRequest_Archive with actor = env.venue)
   pure ()
@@ -1007,7 +1091,7 @@ executorCannotSignARequestAsRegistrar = script do
       vaultId = env.vaultId; vaultRegistrar = env.venue; executors = [env.venue]
       owner = env.alice; sender = basicAccount env.alice; receiverAccount = basicAccount env.venue; receiver = env.venue; label = "r1"; shares = 40.0; anchor = coerceContractId req.requestCid
       shareAllocation = req.shareAllocation; underlyingAllocation = venues
-      expiresAt = forgedAt; epoch = 1; minAssetsOut = None; filledIn = None
+      expiresAt = forgedAt; requestedBefore = forgedAt; minAssetsOut = None; filledIn = None; feeCapBps = 0
   failsWith "request.vaultRegistrar" =<<
     fulfilAs env env.venue [req with requestCid = forged; underlyingAllocation = venues]
   unlocked env (usdId env) env.venue >>= (=== 0.0)
@@ -1051,11 +1135,13 @@ withLoss env = do
     submit (actAs [env.custodian, env.usd.admin]) (archiveCmd cid)
   closeQueued env >>= openQueued env
 
--- | A redemption that pays nothing at the current rate is refused when requested.
-dustRequestIsRefused : Script ()
-dustRequestIsRefused = script do
+-- | A request of nothing is refused; one paying nothing is refused only at its fill, as a request reads no price.
+aRequestOfNothingIsRefused : Script ()
+aRequestOfNothingIsRefused = script do
   env <- withLoss =<< setup
-  failsWith "the redemption pays out at the current rate" =<< requestTerms env env.alice "r1" 0.0000000001 env.alice None
+  failsWith "the redemption is positive" =<< requestTerms env env.alice "r1" 0.0 env.alice None
+  Right _ <- requestTerms env env.alice "r2" 0.0000000001 env.alice None
+  pure ()
 
 -- | A request that paid something when made but nothing at fulfilment is refused, and names itself.
 requestWorthNothingAtFulfilmentIsRefused : Script ()
@@ -1068,10 +1154,9 @@ requestWorthNothingAtFulfilmentIsRefused = script do
 -- Pending
 -----------
 
--- | A party's pending redemptions under a period's id: each of their live requests from that period, once. Not another
--- party's, another period's, another vault's, an expired one, or a record the registrar did not sign.
-pendingCountsTheirRequestsOfThatPeriodOnce : Script ()
-pendingCountsTheirRequestsOfThatPeriodOnce = script do
+-- | Pending redemptions count each live request of the party's own, of this vault, once, and nothing else.
+pendingCountsTheirLiveRequestsOnce : Script ()
+pendingCountsTheirLiveRequestsOnce = script do
   env <- setup
   (first, r1) <- queueRequest env env.alice "r1" 30.0
   (_, r2) <- queueRequest env env.alice "r2" 20.0
@@ -1084,17 +1169,17 @@ pendingCountsTheirRequestsOfThatPeriodOnce = script do
       vaultId = env.vaultId; vaultRegistrar = env.venue; executors = [env.venue]
       owner = env.alice; sender = basicAccount env.alice; receiverAccount = basicAccount env.alice; receiver = env.alice; label = "f1"; shares = 1000.0; anchor = coerceContractId r1.requestCid
       shareAllocation = r1.shareAllocation; underlyingAllocation = r1.underlyingAllocation
-      expiresAt = addRelTime forgedAt (days 1); epoch = 1; minAssetsOut = None; filledIn = None
+      expiresAt = addRelTime forgedAt (days 1); requestedBefore = forgedAt; minAssetsOut = None; filledIn = None; feeCapBps = 0
   other <- anotherVault env "queued-redeem-2"
   (_, elsewhere) <- queueRequest other env.alice "o1" 30.0
   next <- nextPeriod env
   (second, r3) <- queueRequest next env.alice "r3" 7.0
-  (first, second) === (1, 2)
+  (first, second) === (0, 0)
   let named = [r1.requestCid, r1.requestCid, r2.requestCid, bobs.requestCid, forged, elsewhere.requestCid, r3.requestCid]
-  pending next first env.alice named >>= (=== 50.0)
-  pending next second env.alice named >>= (=== 7.0)
+  pending next 0 env.alice named >>= (=== 57.0)
+  pending next 1 env.alice named >>= (=== 0.0)
   passTime (window + hours 2)
-  pending next first env.alice named >>= (=== 0.0)
+  pending next 0 env.alice named >>= (=== 0.0)
 
 -- Cleanup
 -----------
@@ -1172,7 +1257,7 @@ rejectReturnsTheEscrow = script do
   Right tree <- rejectTreeAs env env.venue [req] "receiver blocked"
   unlocked env (sharesId env) env.alice >>= (=== 100.0)
   query @R.QueuedRedeemRequest env.alice >>= (=== []) . map snd
-  reported tree === [RequestClosed with request = RequestRef 1 "r1"; amount = 40.0; reason = CR_Rejected]
+  reported tree === [RequestClosed with request = RequestRef 0 "r1"; amount = 40.0; reason = CR_Rejected]
 
 rejectionByAnotherPartyIsRefused : Script ()
 rejectionByAnotherPartyIsRefused = script do
@@ -1191,7 +1276,7 @@ rejectRefusesARecordTheRegistrarDidNotSign = script do
       vaultId = env.vaultId; vaultRegistrar = env.venue; executors = [env.venue]
       owner = env.alice; sender = basicAccount env.alice; receiverAccount = basicAccount env.alice; receiver = env.alice; label = "r1"; shares = 40.0; anchor = coerceContractId req.requestCid
       shareAllocation = req.shareAllocation; underlyingAllocation = req.underlyingAllocation
-      expiresAt = forgedAt; epoch = 1; minAssetsOut = None; filledIn = None
+      expiresAt = forgedAt; requestedBefore = forgedAt; minAssetsOut = None; filledIn = None; feeCapBps = 0
   failsWith "request.vaultRegistrar" =<< rejectAs env env.venue [req with requestCid = forged] "forged"
   unlocked env (sharesId env) env.alice >>= (=== 60.0)
 
@@ -1213,15 +1298,13 @@ aPoisonedRequestIsSplitOffAndRejected = script do
 -- Pricing by period
 ---------------------
 
--- | A request is filled only once the period it was made in has closed; its id is that period.
-aRequestIsNotFilledInItsOwnPeriod : Script ()
-aRequestIsNotFilledInItsOwnPeriod = script do
+-- | A request is filled only at a price opened at or after its `requestedBefore`.
+aRequestIsNotFilledBeforeItsPriceIsStruck : Script ()
+aRequestIsNotFilledBeforeItsPriceIsStruck = script do
   env <- setup
-  (first, req) <- queueRequest env env.alice "r1" 40.0
-  failsWith "a request is filled after the period it was made in" =<< fulfilNow env env.venue [req]
+  (_, req) <- queueRequest env env.alice "r1" 40.0
+  failsWith "no period named opened first at or after the request's requestedBefore" =<< fulfilNow env env.venue [req]
   next <- nextPeriod env
-  (second, _) <- queueRequest next env.alice "r2" 10.0
-  (first, second) === (1, 2)
   Right () <- fulfilNow next env.venue [req]
   unlocked env (usdId env) env.alice >>= (=== 40.0)
 
@@ -1249,10 +1332,10 @@ theRequesterBearsAFallBeforeTheirPeriodCloses = script do
   next <- nextPeriod env
   Right () <- fulfilAs next env.venue [req]
   counted <- nextPeriod next
-  Some vault <- queryContractId env.registrar counted.vaultCid
+  Some price <- queryContractId env.registrar counted.priceCid
   let paid = sharesToAssets 100.0 80.0 50.0
   unlocked env (usdId env) env.alice >>= (=== paid)
-  (vault.totalShares, vault.totalAssets) === (50.0, 80.0 - paid)
+  (price.totalShares, price.totalAssets) === (50.0, 80.0 - paid)
 
 -- | Requests from one period fill at one price, however the executors order them and whatever lands in between.
 requestsFromOnePeriodShareOnePrice : Script ()
@@ -1297,16 +1380,18 @@ aLateFillAfterAFallGetsTheCurrentPrice = script do
 aLateFillNeedsItsOwnStruckPrice : Script ()
 aLateFillNeedsItsOwnStruckPrice = script do
   (env, r1) <- withAPendingRedemption
-  late <- nextPeriod env
-  failsWith "no price struck for period 2" =<< fulfilAtTree late env.venue [r1] []
-  forged <- submit env.venue do
-    createCmd R.PeriodPrice with
-      vaultId = env.vaultId; vaultRegistrar = env.venue; executors = [env.venue]
-      epoch = 2; totalShares = 1.0; totalAssets = 100.0; allotments = []
-  failsWith "price.vaultRegistrar" =<< fulfilAtTree late env.venue [r1] [forged]
   other <- anotherVault env "queued-redeem-2"
   _ <- nextPeriod other
   theirs <- pricesOf other
+  late <- nextPeriod env
+  failsWith "no period named opened first at or after the request's requestedBefore" =<< fulfilAtTree late env.venue [r1] []
+  Some r <- queryContractId env.registrar r1.requestCid
+  forged <- submit env.venue do
+    createCmd R.PeriodPrice with
+      vaultId = env.vaultId; vaultRegistrar = env.venue; executors = [env.venue]
+      epoch = 2; validFrom = r.requestedBefore; previousValidFrom = addRelTime r.requestedBefore (hours (-1))
+      totalShares = 1.0; totalAssets = 100.0; allotments = []
+  failsWith "price.vaultRegistrar" =<< fulfilAtTree late env.venue [r1] [forged]
   failsWith "price.vaultId" =<< fulfilAtTree late env.venue [r1] theirs
   Right _ <- fulfilNowTree late env.venue [r1]
   pure ()
@@ -1356,8 +1441,8 @@ aQueuedRollBeyondTheLimitsNeedsTheCustodian = script do
   failsWith "the price rises within the vault's limit" =<< open False [env.registrar]
   failsWith "requires authorizers" =<< open True [env.registrar]
   Right opened <- open True [env.registrar, env.custodian]
-  Some vault <- queryContractId env.registrar opened
-  (vault.epoch, vault.totalAssets) === (2, 110.0)
+  Some price <- queryContractId env.registrar opened
+  (price.epoch, price.totalAssets) === (2, 110.0)
   prices <- map snd <$> query @R.PeriodPrice env.registrar
   map (\p -> (p.epoch, p.totalAssets)) prices === [(2, 110.0)]
 
@@ -1380,16 +1465,16 @@ aThirdPartyReceiverIsPaid = script do
 -----------------------
 
 -- | A request publishes, as the token standard's allocation request, exactly the escrow and receipt it needs, under its
--- own settlement, committed until the period's end plus the window.
+-- own settlement, committed until its `requestedBefore`, the period's end, plus the window.
 requestPublishesTheAllocationsItNeeds : Script ()
 requestPublishesTheAllocationsItNeeds = script do
   env <- setup
-  Some vault <- queryContractId env.registrar env.vaultCid
+  Some price <- queryContractId env.registrar env.priceCid
   bob <- allocateParty "bob"
   Right _ <- requestTerms env env.alice "r1" 10.0 bob None
   (cid, r) <- published env env.alice "r1"
   r.settlement === (settlementOf env) with cid = Some (toAnyContractId r.anchor)
-  let deadline = Some (addRelTime vault.rateValidUntil window)
+  let deadline = Some (addRelTime price.validUntil window)
   Some v <- queryInterfaceContractId @AR.AllocationRequest bob (toInterfaceContractId @AR.AllocationRequest cid)
   v.allocations ===
     [ V2.AllocationSpecification with
@@ -1429,9 +1514,9 @@ onlyTheRequestedAllocationsBind = script do
   Right _ <- bindAs env env.venue cid escrowed bobs
   pure ()
 
--- | Allocations bind up to, not at, the end of the request's period, so none is made knowing the price.
-allocationsBindBeforeThePeriodEnds : Script ()
-allocationsBindBeforeThePeriodEnds = script do
+-- | Allocations bind up to, not at, the request's `requestedBefore`, so none is made knowing the price.
+allocationsBindBeforeTheirRequestedBefore : Script ()
+allocationsBindBeforeTheirRequestedBefore = script do
   env <- setup
   Right _ <- requestTerms env env.alice "r1" 10.0 env.alice None
   Right _ <- requestTerms env env.alice "r2" 10.0 env.alice None
@@ -1442,18 +1527,23 @@ allocationsBindBeforeThePeriodEnds = script do
   setTime (addRelTime r1.fundBy (microseconds (-1)))
   Right _ <- bindAs env env.venue c1 e1 a1
   setTime r1.fundBy
-  failsWith "rate period is still open" =<< bindAs env env.venue c2 e2 a2
+  failsWith "allocations are bound before the request's requestedBefore" =<< bindAs env env.venue c2 e2 a2
 
--- | A period rolled early has struck the next price, so allocations are no longer bound to its requests.
-allocationsAreNotBoundAfterAnEarlyRoll : Script ()
-allocationsAreNotBoundAfterAnEarlyRoll = script do
+-- | A request fills at the first price opened at or after its `requestedBefore`, not one struck before it.
+anEarlyRollLeavesARequestToTheNextPrice : Script ()
+anEarlyRollLeavesARequestToTheNextPrice = script do
   env <- setup
   Right _ <- requestTerms env env.alice "r1" 10.0 env.alice None
   (cid, r) <- published env env.alice "r1"
   escrowed <- escrowAsRequested env r
   receiving <- receiptAsRequested env r
-  next <- nextPeriod env
-  failsWith "allocations are bound in the request's own period" =<< bindAs next env.venue cid escrowed receiving
+  early <- closeQueued env >>= openQueued env
+  Right _ <- bindAs early env.venue cid escrowed receiving
+  req <- requestOf env env.alice "r1"
+  failsWith "no period named opened first at or after the request's requestedBefore" =<< fulfilNow early env.venue [req]
+  next <- nextPeriod early
+  Right () <- fulfilNow next env.venue [req]
+  unlocked env (usdId env) env.alice >>= (=== 10.0)
 
 viewStatesItsRequestPolicies : Script ()
 viewStatesItsRequestPolicies = script do
@@ -1463,3 +1553,32 @@ viewStatesItsRequestPolicies = script do
   TextMap.lookup requestPricingKey policies === Some "period-close"
   TextMap.lookup requestFeeKey policies === Some "fill"
   TextMap.lookup fillOrderKey policies === Some "discretionary"
+
+-- Request terms
+-----------------
+
+-- | Under a fee rule, a fill's fee may reach the one shown at the request but not exceed it.
+ruleFeesStayWithinTheCap : Script ()
+ruleFeesStayWithinTheCap = script do
+  env <- setupTerms 0 100 None (openTerms with feeByRule = True)
+  (_, req) <- queueRequest env env.alice "r1" 40.0
+  ready <- readyToFill env [req]
+  failsWith "the fill's fee is at most the one shown when the request was made" =<< fulfilNowTree (ready with fillFeeBps = Some 101) env.venue [req]
+  Right tree <- fulfilNowTree (ready with fillFeeBps = Some 60) env.venue [req]
+  reported tree === [Withdrew with
+    assets = 39.76; shares = 40.0; fee = 0.24; priceShares = 100.0000000001; priceAssets = 100.0000000001
+    fromRequest = Some (RequestRef 0 "r1"); batch = None]
+
+-- | A vault that sets every deadline refuses a request naming one, and says so on its view.
+vaultSetDeadlinesAreNotChosen : Script ()
+vaultSetDeadlinesAreNotChosen = script do
+  env <- setupTerms 0 0 None (openTerms with requesterDeadline = False)
+  vd <- vaultDisclosure env
+  (requestedAt, requestedBefore) <- walletTimes env
+  failsWith "the vault sets every request's deadline" =<< trySubmit (actAs env.alice <> discloseMany [vd]) do
+    exerciseCmd (toInterfaceContractId env.vaultCid : ContractId VaultAsyncRedeem) Vault_RequestRedeem with
+      owner = basicAccount env.alice; label = "r1"; shares = 10.0; receiver = basicAccount env.alice; minAssetsOut = None
+      requestedAt; requestedBefore; deadline = Some (addRelTime requestedBefore (hours 1)); actors = [env.alice]
+      extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+  Some async <- queryInterfaceContractId env.registrar (toInterfaceContractId @VaultAsyncRedeem env.vaultCid)
+  TextMap.lookup requestDeadlineKey async.meta.values === Some "vault"

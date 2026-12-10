@@ -5,7 +5,7 @@ import DA.Math (exp)
 import DA.Numeric qualified as N
 import DA.Time (convertRelTimeToMicroseconds, subTime)
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 
 ulp : Decimal
 ulp = 0.0000000001

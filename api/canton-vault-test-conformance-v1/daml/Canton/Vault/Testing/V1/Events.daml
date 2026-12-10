@@ -7,16 +7,19 @@ import DA.Optional (isSome)
 import Daml.Script
 
 
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Testing.V1.Flow
 import Canton.Vault.Testing.V1.Harness
+import Canton.Vault.Testing.V1.Quote (accrued, down, gross, net, up)
 import Canton.Vault.Testing.V1.Read
 
--- | Each instant action is reported once, with what moved, to the parties of both accounts and the actors. A vault
--- with a queue must report; one without may not, and then this is skipped.
+-- | Each instant action is reported once, with its price and fee, to both accounts' parties and the actors.
 instantActionsAreReported : Harness -> Script ()
 instantActionsAreReported h = do
-  found <- h.deploy plainConfig
+  withFees <- h.deploy (plainConfig with depositFeeBps = 30; mintFeeBps = 30; withdrawFeeBps = 250; redeemFeeBps = 250)
+  found <- case withFees of
+    Some d -> pure (Some d)
+    None -> h.deploy plainConfig
   case found of
     None -> skip (h.name <> " offers no plain vault")
     Some d -> do
@@ -26,14 +29,22 @@ instantActionsAreReported h = do
       d.fund alice 100.0
       v <- viewOf d
       let check what step expected = do
+            p <- priceViewOf d
+            t <- getTime
+            let s = p.totalShares + v.virtualShares
+                a = accrued p t + v.virtualAssets
             (result, tree) <- succeeded what =<< performTree d [alice] step
             let reports = [r | r <- reportsIn [tree], r.vaultRegistrar == v.vaultRegistrar, r.vaultId == v.vaultId]
             if null reports && not (isSome d.queue) then skip (what <> " is not reported, as a vault with no queue may") else do
-              map (.event) reports === [expected result]
+              map (.event) reports === [expected s a result]
               shownToTheirParties what reports
+          deposited fee s a r = Deposited with
+            assets = r.assets; shares = r.shares; fee; priceShares = s; priceAssets = a; fromRequest = None; batch = None
+          withdrew fee s a r = Withdrew with
+            assets = r.assets; shares = r.shares; fee; priceShares = s; priceAssets = a; fromRequest = None; batch = None
       when (depositsByVault d) do
-        check "a deposit" (Deposit 10.0 me me None) (\r -> Deposited with assets = r.assets; shares = r.shares; fromRequest = None)
-        check "a mint" (Mint 1.0 me me None) (\r -> Deposited with assets = r.assets; shares = r.shares; fromRequest = None)
+        check "a deposit" (Deposit 10.0 me me None) (\s a r -> deposited (r.assets - net v.depositFeeBps r.assets) s a r)
+        check "a mint" (Mint 1.0 me me None) (\s a r -> deposited (r.assets - up r.shares a s) s a r)
       unless (redemptionsQueued d) do
-        check "a redemption" (Redeem 1.0 me me None) (\r -> Withdrew with assets = r.assets; shares = r.shares; fromRequest = None)
-        check "a withdrawal" (Withdraw 1.0 me me None) (\r -> Withdrew with assets = r.assets; shares = r.shares; fromRequest = None)
+        check "a redemption" (Redeem 1.0 me me None) (\s a r -> withdrew (down r.shares a s - r.assets) s a r)
+        check "a withdrawal" (Withdraw 1.0 me me None) (\s a r -> withdrew (optional 0.0 identity (gross v.withdrawFeeBps r.assets) - r.assets) s a r)

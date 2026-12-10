@@ -7,9 +7,9 @@ import DA.List (sort)
 import DA.Time (hours)
 import Daml.Script
 
-import Canton.Vault.V1
-import Canton.Vault.AsyncDeposit.V1
-import Canton.Vault.AsyncRedeem.V1
+import Canton.Api.Vault.V1
+import Canton.Api.Vault.AsyncDeposit.V1
+import Canton.Api.Vault.AsyncRedeem.V1
 import Canton.Vault.Reference.Share
 import Canton.Vault.Test.Deposit
 import Canton.Vault.Test.MockToken
@@ -45,6 +45,7 @@ depositTo f receiver assets = do
   ds <- vaultDisclosure f
   _ <- submit (actAs f.alice <> discloseMany ds) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice; assets; receiver; minSharesOut = None; actors = [f.alice]
       extraArgs = depositArgs f [funds]
   pure ()
@@ -58,17 +59,18 @@ template AccountProbe
     choice Probe_Maxes : (Decimal, Decimal, Decimal, Decimal)
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         account : V2.Account
         extraArgs : ExtraArgs
       controller caller
       do
         vault <- fetch vaultCid
-        (,,,) <$> maxDeposit vault account extraArgs <*> maxMint vault account extraArgs
-              <*> maxWithdraw vault account extraArgs <*> maxRedeem vault account extraArgs
+        (,,,) <$> maxDeposit vault priceCid account extraArgs <*> maxMint vault priceCid account extraArgs
+              <*> maxWithdraw vault priceCid account extraArgs <*> maxRedeem vault priceCid account extraArgs
 
 maxesFor : Fixture -> V2.Account -> ExtraArgs -> Script (Decimal, Decimal, Decimal, Decimal)
 maxesFor f account extraArgs = submit f.registrar do
-  createAndExerciseCmd (AccountProbe with caller = f.registrar) Probe_Maxes with vaultCid = f.vaultCid; account; extraArgs
+  createAndExerciseCmd (AccountProbe with caller = f.registrar) Probe_Maxes with vaultCid = f.vaultCid; priceCid = toInterfaceContractId f.priceCid; account; extraArgs
 
 -- | Once the period has ended every action fails, so every max method returns zero.
 maxesAreZeroOnceThePeriodEnds : Script ()
@@ -92,6 +94,7 @@ sharesGoToTheNamedAccount = script do
   ds <- vaultDisclosure f
   _ <- submit (actAs f.alice <> discloseMany ds) do
     exerciseCmd f.vaultCid Vault_Mint with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice; shares = 10.0; receiver = savings f; maxAssetsIn = None; actors = [f.alice]
       extraArgs = depositArgs f [funds]
   sort <$> sharesByAccount f >>= (=== [(savings f, 10.0), (savings f, 100.0)])
@@ -118,6 +121,7 @@ exitsUseTheNamedAccounts = script do
   ownedDs <- forA owned $ \cid -> queryDisclosure f.alice cid
   _ <- submit (actAs f.alice <> discloseMany (ds <> poolDs <> [d | Some d <- ownedDs])) do
     exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId f.priceCid
       shares = 40.0; owner = savings f; receiver = payout f; minAssetsOut = None; actors = [f.alice]
       extraArgs = args
   remaining <- sharesByAccount f
@@ -130,6 +134,7 @@ exitsUseTheNamedAccounts = script do
   ownedDs' <- forA owned' $ \cid -> queryDisclosure f.alice cid
   _ <- submit (actAs f.alice <> discloseMany (ds <> poolDs' <> [d | Some d <- ownedDs'])) do
     exerciseCmd f.vaultCid Vault_Withdraw with
+      priceCid = toInterfaceContractId f.priceCid
       assets = 10.0; owner = savings f; receiver = payout f; maxSharesIn = None; actors = [f.alice]
       extraArgs = redeemArgs f (map (toInterfaceContractId . fst) pool') owned'
   after <- sharesByAccount f
@@ -150,9 +155,11 @@ instantChoicesRefuseAnAccountWithNoOwner = script do
   ds <- vaultDisclosure f
   let pay sender receiver = trySubmit (actAs f.alice <> discloseMany ds) do
         exerciseCmd f.vaultCid Vault_Deposit with
+          priceCid = toInterfaceContractId f.priceCid
           sender; assets = 10.0; receiver; minSharesOut = None; actors = [f.alice]; extraArgs = depositArgs f [funds]
       mintTo receiver = trySubmit (actAs f.alice <> discloseMany ds) do
         exerciseCmd f.vaultCid Vault_Mint with
+          priceCid = toInterfaceContractId f.priceCid
           sender = alice; shares = 10.0; receiver; maxAssetsIn = None; actors = [f.alice]; extraArgs = depositArgs f [funds]
   failsWith "sender has an owner" =<< pay noOwner alice
   failsWith "receiver has an owner" =<< pay alice noOwner
@@ -164,9 +171,11 @@ instantChoicesRefuseAnAccountWithNoOwner = script do
   let args = redeemArgs f (map (toInterfaceContractId . fst) pool) owned
       redeem owner receiver = trySubmit (actAs f.alice <> discloseMany (ds <> poolDs)) do
         exerciseCmd f.vaultCid Vault_Redeem with
+          priceCid = toInterfaceContractId f.priceCid
           shares = 10.0; owner; receiver; minAssetsOut = None; actors = [f.alice]; extraArgs = args
       withdraw owner receiver = trySubmit (actAs f.alice <> discloseMany (ds <> poolDs)) do
         exerciseCmd f.vaultCid Vault_Withdraw with
+          priceCid = toInterfaceContractId f.priceCid
           assets = 10.0; owner; receiver; maxSharesIn = None; actors = [f.alice]; extraArgs = args
   forA_ [redeem, withdraw] $ \exit -> do
     failsWith "owner has an owner" =<< exit noOwner alice
@@ -178,18 +187,22 @@ requestsRefuseAnAccountWithNoOwner = script do
   let alice = basicAccount env.alice
       none = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
   vd <- QD.vaultDisclosure env
+  (requestedAt, requestedBefore) <- QD.walletTimes env
   let requestDeposit sender receiver = trySubmit (actAs env.alice <> discloseMany [vd]) do
         exerciseCmd (toInterfaceContractId env.vaultCid : ContractId VaultAsyncDeposit) Vault_RequestDeposit with
           label = "r1"; assets = 10.0; sender; receiver; minSharesOut = None; actors = [env.alice]; extraArgs = none
+          requestedAt; requestedBefore; deadline = None
   failsWith "sender has an owner" =<< requestDeposit noOwner alice
   failsWith "receiver has an owner" =<< requestDeposit alice noOwner
 
   renv <- QR.setup
   rvd <- QR.vaultDisclosure renv
+  (rAt, rBefore) <- QR.walletTimes renv
   let ralice = basicAccount renv.alice
       requestRedeem owner receiver = trySubmit (actAs renv.alice <> discloseMany [rvd]) do
         exerciseCmd (toInterfaceContractId renv.vaultCid : ContractId VaultAsyncRedeem) Vault_RequestRedeem with
           label = "r1"; shares = 10.0; owner; receiver; minAssetsOut = None; actors = [renv.alice]; extraArgs = none
+          requestedAt = rAt; requestedBefore = rBefore; deadline = None
   failsWith "owner has an owner" =<< requestRedeem noOwner ralice
   failsWith "receiver has an owner" =<< requestRedeem ralice noOwner
 
@@ -221,11 +234,12 @@ aCustodianAccountWithAnIdHoldsThePool = script do
   poolDs <- poolDisclosures f
   _ <- submit (actAs f.alice <> discloseMany (ds <> poolDs)) do
     exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId f.priceCid
       shares = 40.0; owner = basicAccount f.alice; receiver = basicAccount f.alice; minAssetsOut = None
       actors = [f.alice]; extraArgs = redeemArgs f (map (toInterfaceContractId . fst) held) owned
   custodianHoldings f >>= (=== [(pool, 60.0)])
 
-  rolled <- rollPeriod f t
+  rolled <- rollPeriod f f.priceCid
   Some after <- queryContractId f.registrar rolled
   after.totalAssets === 60.0
 

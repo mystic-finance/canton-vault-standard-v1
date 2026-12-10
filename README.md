@@ -19,16 +19,31 @@ transaction. A leg that comes back pending rather than completed mints nothing.
 The reverse applies to redemptions - the caller names the holdings that fund each leg in
 `extraArgs.context`, since a registry cannot search the ledger to find them.
 
-Pricing is fixed for a rate period published on the vault's view, with optionally
-linear or continuous accrual. Each vault takes its price from one of two sources, set
-at creation: its either a pool, measured from the custodian's holdings at each
-roll, or an oracle, used up via roll by attestations of the price per share. Attestations are of each vault's oracle feed, and how fresh it must be is the operator's choice. Every
-quantity rounds in the vault's favour, and a deposit that would mint zero
-shares is rejected. Without accrual, no action reads the clock and the period's end
-and any expiry are checked as ledger-time bounds - this happens because the token standard checks period deadlines, so an action prepared for external signing stays valid until its period ends.
+Pricing is fixed for a period, published on a price contract of its own beside
+the vault, with optional linear or continuous accrual. Each vault takes its price from one of two sources, set
+at creation: its pool, measured from the custodian's holdings at each
+roll, or an oracle, whose attestation of the price per share each roll uses up.
+An attestation must be the vault's oracle's, for this vault, not from the future
+and newer than the last; how fresh it must be is the operator's choice.
+
+Vaults in different underlyings can issue one share instrument as a share
+class (`ShareClass`). The class opens every member's period together, from one
+oracle valuation that prices a share in each member's underlying, counting the
+shares all of them issued, so a share deposited in one member redeems in another
+for the same value. A member cannot open a period on its own, and pays out only
+from its own pool. Members may be instant or queued: the class records each
+queued member's struck price, and gives a queued-redemption member the allotments
+it fills, as its own roll would.
+
+Every quantity rounds in the vault's favour, and a deposit that would mint zero
+shares is rejected. Without accrual no action reads the clock: the period's end
+and any expiry are checked as ledger-time bounds, as the token standard checks
+its deadlines, so an action prepared for external signing stays valid until its
+period ends.
 
 The choices are nonconsuming, so concurrent deposits do not contend on the vault
-contract. Each action records what it moved, and the registrar folds those in
+contract, and opening a period replaces the price contract and leaves the vault
+contract as it is. Each action records what it moved, and the registrar folds those in
 when it opens the next rate period, merging them as they accumulate so a roll
 stays small. Each action is also reported to the parties who took it and its
 receiver, through a log created and archived in the same transaction, as the
@@ -40,18 +55,20 @@ leaves nothing on the ledger.
 A queued vault takes a request instead of settling at once. The request names
 its terms, and the vault publishes the allocations it needs as the token
 standard's `AllocationRequest`: the requester's escrow and the receiver's
-authorization, each specified exactly, committed until the request's period ends
-plus the vault's window, and under the request's own settlement, so an allocation
-made for one request can settle no other. Wallets allocate as requested; the
-executors bind the allocations to the request before its period ends, so nobody
-funds a request after seeing its price, and a request left unfunded is dropped.
-The bound request is registrar-signed, and its id is the rate period it was made
-in.
+authorization, each specified exactly, committed until the request's
+`requestedBefore` plus the vault's window, or an earlier deadline the requester
+sets, and under the request's own settlement, so an allocation made for one
+request can settle no other. A request reads no price, so one prepared before a
+period opens still goes through after it. Wallets allocate as requested; the
+executors bind the allocations to the request before its `requestedBefore`, so
+nobody funds a request after seeing its price, and a request left unfunded is
+dropped. The bound request is registrar-signed, and every request takes the id
+`0`, since the period that prices it is known only once it opens.
 
-Once that period closes, executors fulfil requests in batches, settling both
-registries' legs in one transaction, at the price struck when the next period has been
-opened: everyone who requested in a period gets one price, which nobody knew
-when they requested. A request filled later than that gets the current price if
+Once a period opens at or after a request's `requestedBefore`, executors fulfil
+it in batches, settling both registries' legs in one transaction, at the price
+struck when that period opened: everyone whose `requestedBefore` falls in a
+period gets one price, which nobody knew when they requested. A request filled later than that gets the current price if
 it is worse for the requester, so a late fill never beats the market. A
 requester may set a minimum below which the request is not filled.
 
@@ -74,7 +91,9 @@ registry, all inside one fulfilment transaction.
 
 Fulfilments and rejections are reported to the requester and receiver through a
 log created and archived in the same transaction, as the token standard's event
-log does, so they leave nothing on the ledger. Requests expire with their escrow.
+log does, so they leave nothing on the ledger. Each deposit and withdrawal, instant
+or filled, names the totals it was priced at and the fee it took, and each fill
+the executors' id for its batch. Requests expire with their escrow.
 The registrar folds period flows together as they accumulate
 (`PeriodFlow_Merge`) and drops expired requests and old struck prices, so neither
 the roll nor the ledger grows with activity.
@@ -107,9 +126,9 @@ the roll nor the ledger grows with activity.
 
 | | |
 | --- | --- |
-| `api/canton-vault-v1/` | `canton-vault-v1` — the `Vault` interface and its types, which every vault implements |
-| `api/canton-vault-async-deposit-v1/` | `canton-vault-async-deposit-v1` — `VaultAsyncDeposit`, for vaults that queue deposits |
-| `api/canton-vault-async-redeem-v1/` | `canton-vault-async-redeem-v1` — `VaultAsyncRedeem`, for vaults that queue redemptions |
+| `api/canton-api-vault-v1/` | `canton-api-vault-v1` — the `Vault` interface and its types, which every vault implements |
+| `api/canton-api-vault-async-deposit-v1/` | `canton-api-vault-async-deposit-v1` — `VaultAsyncDeposit`, for vaults that queue deposits |
+| `api/canton-api-vault-async-redeem-v1/` | `canton-api-vault-async-redeem-v1` — `VaultAsyncRedeem`, for vaults that queue redemptions |
 | `reference/` | `canton-vault-reference-v1` — the instant vault, and queued-deposit and queued-redemption vaults |
 | `test/` | `canton-vault-standard-test` — Daml Script tests and a mock underlying registry |
 | `dependencies/` | Vendored Splice DARs; see `dependencies/VERSIONS.md` |

@@ -1,18 +1,19 @@
 -- | What an implementer supplies so the conformance suite can drive their vault.
 --
 -- The standard leaves deploying a vault, funding parties, serving choice
--- contexts, rolling rate periods and filling requests to the implementer; the
+-- contexts, rolling price periods and filling requests to the implementer; the
 -- suite reaches them only through a `Harness`. Everything else it does through
 -- the standard's interfaces, as a wallet would.
 module Canton.Vault.Testing.V1.Harness where
 
+import DA.Time (RelTime)
 import Daml.Script
 
 import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.HoldingV2
 import Splice.Api.Token.AllocationV2 (Allocation, AllocationSpecification, SettlementInfo)
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 
 -- | The fees, limit and accrual a property asks a new vault for.
 data VaultConfig = VaultConfig with
@@ -24,11 +25,19 @@ data VaultConfig = VaultConfig with
       -- ^ The most one deposit may bring in, or `None` for no limit.
     accrual : Optional Accrual
       -- ^ The accrual the vault's rate carries, or `None` for a fixed price.
+    minRequest : Optional Decimal
+      -- ^ The smallest request each queued direction takes, or `None` for no minimum.
+    feeByRule : Bool
+      -- ^ Whether each queued direction's fills charge a fee set by rule, at most the one shown at the request.
+    vaultSetsDeadline : Bool
+      -- ^ Whether each queued direction refuses a deadline the requester sets.
   deriving (Eq, Show)
 
--- | No fees, no limit and no accrual.
+-- | No fees, no limits and no accrual.
 plainConfig : VaultConfig
-plainConfig = VaultConfig with depositFeeBps = 0; mintFeeBps = 0; withdrawFeeBps = 0; redeemFeeBps = 0; depositCap = None; accrual = None
+plainConfig = VaultConfig with
+  depositFeeBps = 0; mintFeeBps = 0; withdrawFeeBps = 0; redeemFeeBps = 0; depositCap = None; accrual = None; minRequest = None
+  feeByRule = False; vaultSetsDeadline = False
 
 -- | A choice's context and the contracts to disclose with it, as the vault's
 -- endpoint would serve them.
@@ -50,16 +59,22 @@ data Deployment = Deployment with
       -- ^ A stakeholder of the vault, who reads its methods on-ledger.
     vault : Script (ContractId Vault)
       -- ^ The vault as it stands; it may be a new contract after any action.
+    price : Script (ContractId VaultPrice)
+      -- ^ The vault's current price; it may be a new contract after any action.
     fund : Party -> Decimal -> Script ()
       -- ^ Gives the party that much of the underlying in its basic account.
     entry : Account -> Script Prepared
       -- ^ The context for a deposit, mint or deposit request funded from the
-      -- account, naming its holdings of the underlying.
+      -- account, naming its holdings of the underlying, with the vault and its
+      -- current price among the contracts disclosed.
     exit : Account -> Script Prepared
       -- ^ The context for a withdrawal, redemption or redeem request from the
-      -- account, naming its shares and what the vault pays out from.
+      -- account, naming all its shares, locked ones included, and what the
+      -- vault pays out from, with the vault and its current price among the
+      -- contracts disclosed.
     nextPeriod : Script [TransactionTree]
-      -- ^ Ends the rate period and opens the next.
+      -- ^ Ends the price's period, no earlier than its `validUntil`, and opens
+      -- the next.
     changeValue : Optional (Decimal -> Script ())
       -- ^ Multiplies the vault's value outside vault actions, as yield or a
       -- loss would, shown from the next period; `None` if the implementation
@@ -71,6 +86,10 @@ data Deployment = Deployment with
       -- the vault's books, when the test environment can't complete a deposit
       -- through the vault; properties that need one to succeed are then
       -- skipped.
+    lockShares : Optional (Party -> Optional Time -> Optional RelTime -> Script ())
+      -- ^ Locks the party's shares in its basic account with the `expiresAt`
+      -- and `expiresAfter` given, as a lender or a vesting schedule would;
+      -- `None` if the share registry can't.
 
 -- | The executors' side of a vault's queue.
 data Queue = Queue with
@@ -81,11 +100,13 @@ data Queue = Queue with
     allocate : Party -> AllocationSpecification -> SettlementInfo -> Script (ContractId Allocation)
       -- ^ Makes the allocation as the party's wallet would, through the
       -- registry the specification's admin names.
-    accept : Party -> Text -> [ContractId Allocation] -> Script [TransactionTree]
+    accept : Party -> Text -> [ContractId Allocation] -> Script (Either SubmitError [TransactionTree])
       -- ^ Accepts the funding of the requester's request under the label,
-      -- given its allocations in the order its allocation request lists them.
+      -- given its allocations in the order its allocation request lists them,
+      -- or the vault's refusal.
     fill : Script [TransactionTree]
-      -- ^ Fills every request it can, rolling the period first if it must.
+      -- ^ Fills every request it can, rolling the period first, as
+      -- `nextPeriod` does, if it must.
       -- A request it cannot fill, such as one whose minimum isn't met, is
       -- left queued.
     reject : Optional (Party -> Text -> Script [TransactionTree])
@@ -97,3 +118,7 @@ data Queue = Queue with
       -- in the units requests are made in, and fills what it can, shared as
       -- the vault's fill order says; `None` if the implementation can't make
       -- its vault run short.
+    reclaim : Optional (Account -> Text -> Script Prepared)
+      -- ^ The context for the requester's reclaim of the rest of its request
+      -- under the label, as the vault's endpoint would serve it; `None` if the
+      -- vault never fills a request in part.

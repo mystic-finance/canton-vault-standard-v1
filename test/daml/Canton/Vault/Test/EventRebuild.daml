@@ -7,8 +7,8 @@ import DA.List (dedup, head)
 import DA.Time (addRelTime, days, microseconds)
 import Daml.Script
 
-import Canton.Vault.V1 (RequestId)
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.V1 (RequestId)
+import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Reference.Queue qualified as Q
 import Canton.Vault.Reference.QueuedDeposit qualified as Q
 import Canton.Vault.Reference.QueuedRedeem qualified as R
@@ -27,7 +27,8 @@ rebuilt now ref events
   where
     requested = [a | DepositRequested r a _ <- events, r == ref] <> [s | RedeemRequested r s _ <- events, r == ref]
     deadlines = [d | DepositRequested r _ d <- events, r == ref] <> [d | RedeemRequested r _ d <- events, r == ref]
-    fills = [a | Deposited a _ (Some r) <- events, r == ref] <> [s | Withdrew _ s (Some r) <- events, r == ref]
+    fills = [a | Deposited {assets = a, fromRequest = Some r} <- events, r == ref]
+         <> [s | Withdrew {shares = s, fromRequest = Some r} <- events, r == ref]
     closes = [a | RequestClosed r a _ <- events, r == ref]
 
 -- | Everything queued under the id, from the events alone.
@@ -38,8 +39,8 @@ rebuiltUnder now rid events = sum [rebuilt now r events | r <- dedup (concatMap 
       DepositRequested r _ _ -> [r]
       RedeemRequested r _ _ -> [r]
       RequestClosed r _ _ -> [r]
-      Deposited _ _ (Some r) -> [r]
-      Withdrew _ _ (Some r) -> [r]
+      Deposited {fromRequest = Some r} -> [r]
+      Withdrew {fromRequest = Some r} -> [r]
       _ -> []
 
 -- | A deposit request funded and bound, with what binding it reported.
@@ -112,7 +113,7 @@ depositPendingRebuildsFromEvents = script do
   depositsAgree ready events''' rid [] 0.0
 
   (later, r4, bound4) <- fundedDeposit ready "r4" 30.0
-  later === rid + 1
+  later === rid
   let everything = events''' <> bound4
       deadline = head [d | DepositRequested _ _ d <- bound4]
   setTime (addRelTime deadline (microseconds (-1)))

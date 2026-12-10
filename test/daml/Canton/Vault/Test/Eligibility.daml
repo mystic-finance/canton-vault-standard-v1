@@ -7,7 +7,7 @@ import DA.TextMap qualified as TextMap
 import DA.Time (addRelTime, days, isLedgerTimeLT, minutes)
 import Daml.Script hiding (AnyContractId)
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 import Canton.Vault.Reference.Queue (getContractIds)
 import Canton.Vault.Reference.V1
 import Canton.Vault.Test.Deposit
@@ -41,11 +41,13 @@ template VaultAccess
     nonconsuming choice VaultAccess_Deposit : VaultActionResult
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         assets : Decimal
         minSharesOut : Optional Decimal
         extraArgs : ExtraArgs
       controller holder
       do exercise vaultCid Vault_Deposit with
+           priceCid
            sender = basicAccount holder
            assets; receiver = basicAccount holder; minSharesOut; actors = [holder]
            extraArgs = withEvidence [toAnyContractId self] extraArgs
@@ -71,12 +73,12 @@ template GatedVault
         meta = Metadata with values = TextMap.insert eligibilityKey (accepted gate) v.meta.values
       convertToShares = convertToShares (inner this)
       convertToAssets = convertToAssets (inner this)
-      maxDeposit account extraArgs = do
+      maxDeposit priceCid account extraArgs = do
         ok <- eligibleAccount this account extraArgs
-        if ok then maxDeposit (inner this) account extraArgs else pure 0.0
-      maxMint account extraArgs = do
+        if ok then maxDeposit (inner this) priceCid account extraArgs else pure 0.0
+      maxMint priceCid account extraArgs = do
         ok <- eligibleAccount this account extraArgs
-        if ok then maxMint (inner this) account extraArgs else pure 0.0
+        if ok then maxMint (inner this) priceCid account extraArgs else pure 0.0
       maxWithdraw = maxWithdraw (inner this)
       maxRedeem = maxRedeem (inner this)
       previewDeposit = previewDeposit (inner this)
@@ -98,7 +100,7 @@ template GatedVault
       vault_withdrawImpl = vault_withdrawImpl (inner this)
       vault_redeemImpl = vault_redeemImpl (inner this)
       vault_publicFetchImpl _self _arg = pure (view (toInterface @Vault this))
-      vault_publicConvertToAssetsImpl _self arg = convertToAssets (toInterface @Vault this) arg.shares
+      vault_publicConvertToAssetsImpl _self arg = convertToAssets (toInterface @Vault this) arg.priceCid arg.shares
 
 inner : GatedVault -> Vault
 inner = toInterface . (.vault)
@@ -109,7 +111,11 @@ accepted Access = "access contract"
 
 -- | Whether the evidence named under the eligibility key shows the party may deposit.
 eligible : GatedVault -> Party -> ExtraArgs -> Update Bool
-eligible v party extraArgs = case v.gate of
+eligible v = eligibleFor v.gate v.vault.vaultRegistrar v.vault.vaultId
+
+-- | Whether the evidence shows the party may deposit into the vault with this registrar and id.
+eligibleFor : Gate -> Party -> Text -> Party -> ExtraArgs -> Update Bool
+eligibleFor gate registrar vaultId party extraArgs = case gate of
   Credentials issuers claim -> do
     cids <- getContractIds eligibilityKey extraArgs.context
     oks <- forA cids $ \cid -> do
@@ -121,7 +127,7 @@ eligible v party extraArgs = case v.gate of
     cids <- getContractIds eligibilityKey extraArgs.context
     oks <- forA cids $ \cid -> do
       a <- fetch @VaultAccess cid
-      pure (a.vaultRegistrar == v.vault.vaultRegistrar && a.vaultId == v.vault.vaultId && a.holder == party)
+      pure (a.vaultRegistrar == registrar && a.vaultId == vaultId && a.holder == party)
     pure (or oks)
 
 -- | Whether the account's owner is eligible; an account with no owner never is.
@@ -149,12 +155,13 @@ template MaxDepositReader
     choice MaxDepositReader_Read : Decimal
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         party : Party
         extraArgs : ExtraArgs
       controller readers
       do
         vault <- fetch vaultCid
-        maxDeposit vault (basicAccount party) extraArgs
+        maxDeposit vault priceCid (basicAccount party) extraArgs
 
 -- Helpers
 -----------
@@ -169,18 +176,19 @@ gated f gate = do
 disclosed : Fixture -> ContractId GatedVault -> Script [Disclosure]
 disclosed f g = do
   vd <- fromSome <$> queryDisclosure f.registrar g
+  pd <- fromSome <$> queryDisclosure f.registrar f.priceCid
   rd <- fromSome <$> queryDisclosure f.underlyingAdmin f.registryTemplateCid
-  pure [vd, rd]
+  pure [vd, pd, rd]
 
 maxDepositOf : Fixture -> ContractId GatedVault -> Party -> [AnyContractId] -> Script Decimal
-maxDepositOf f g party = maxDepositSeenBy [f.registrar, party] g party
+maxDepositOf f g party = maxDepositSeenBy f [f.registrar, party] g party
 
 -- | maxDeposit read with the authority of the given readers, who must include a stakeholder of the vault.
-maxDepositSeenBy : [Party] -> ContractId GatedVault -> Party -> [AnyContractId] -> Script Decimal
-maxDepositSeenBy readers g party evidence =
+maxDepositSeenBy : Fixture -> [Party] -> ContractId GatedVault -> Party -> [AnyContractId] -> Script Decimal
+maxDepositSeenBy f readers g party evidence =
   submit (actAs readers) do
     createAndExerciseCmd (MaxDepositReader with readers) MaxDepositReader_Read with
-      vaultCid = toInterfaceContractId g; party
+      vaultCid = toInterfaceContractId g; priceCid = toInterfaceContractId f.priceCid; party
       extraArgs = withEvidence evidence (ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata)
 
 depositInto : Fixture -> ContractId GatedVault -> Party -> Decimal -> [AnyContractId] -> [Disclosure] -> Script (Either SubmitError VaultActionResult)
@@ -189,6 +197,7 @@ depositInto f g party amount evidence extra = do
   ds <- disclosed f g
   trySubmit (actAs party <> discloseMany (ds <> extra)) do
     exerciseCmd (toInterfaceContractId @Vault g) Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount party
       assets = amount; receiver = basicAccount party; minSharesOut = None; actors = [party]
       extraArgs = withEvidence evidence (depositArgs f [funds])
@@ -231,7 +240,7 @@ onlyAnAcceptedCredentialCounts = script do
   other <- credential kyc f.alice "retail"
   refused [toAnyContractId other] []
   bobs <- credential kyc bob "accredited"
-  maxDepositSeenBy [f.registrar, f.alice, bob] g f.alice [toAnyContractId bobs] >>= (=== 0.0)
+  maxDepositSeenBy f [f.registrar, f.alice, bob] g f.alice [toAnyContractId bobs] >>= (=== 0.0)
   bobsD <- fromSome <$> queryDisclosure kyc bobs
   failsWith "requires one of the stakeholders" =<< depositInto f g f.alice 10.0 [toAnyContractId bobs] [bobsD]
   now <- getTime
@@ -253,15 +262,15 @@ anAccessHolderDepositsThroughItsGrant = script do
   funds <- fund f f.alice 10.0
   result <- submit (actAs f.alice <> discloseMany ds) do
     exerciseCmd access VaultAccess_Deposit with
-      vaultCid = toInterfaceContractId g; assets = 10.0; minSharesOut = None; extraArgs = depositArgs f [funds]
+      vaultCid = toInterfaceContractId g; priceCid = toInterfaceContractId f.priceCid; assets = 10.0; minSharesOut = None; extraArgs = depositArgs f [funds]
   result.shares === 10.0
   failsWith "the party is not eligible" =<< depositInto f g bob 10.0 [] []
   accessD <- fromSome <$> queryDisclosure f.registrar access
   bobFunds <- fund f bob 10.0
   failsWith "requires authorizers" =<< trySubmit (actAs bob <> discloseMany (accessD :: ds)) do
     exerciseCmd access VaultAccess_Deposit with
-      vaultCid = toInterfaceContractId g; assets = 10.0; minSharesOut = None; extraArgs = depositArgs f [bobFunds]
-  maxDepositSeenBy [f.registrar, bob] g bob [toAnyContractId access] >>= (=== 0.0)
+      vaultCid = toInterfaceContractId g; priceCid = toInterfaceContractId f.priceCid; assets = 10.0; minSharesOut = None; extraArgs = depositArgs f [bobFunds]
+  maxDepositSeenBy f [f.registrar, bob] g bob [toAnyContractId access] >>= (=== 0.0)
   elsewhere <- submit f.registrar $ createCmd VaultAccess with vaultRegistrar = f.registrar; vaultId = "reference-2"; holder = bob
   maxDepositOf f g bob [toAnyContractId elsewhere] >>= (=== 0.0)
 

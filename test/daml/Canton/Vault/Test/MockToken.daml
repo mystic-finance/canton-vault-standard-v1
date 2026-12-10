@@ -8,7 +8,7 @@ import Splice.Api.Token.HoldingV2 qualified as V2
 import Splice.Api.Token.TransferInstructionV2 qualified as V2
 import Splice.TokenStandard.Utils
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 
 template MockHolding
   with
@@ -238,41 +238,45 @@ template MaxRedeemProbe
     choice Probe_MaxMint : Decimal
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         party : Party
         extraArgs : ExtraArgs
       controller caller
       do
         vault <- fetch vaultCid
-        maxMint vault (basicAccount party) extraArgs
+        maxMint vault priceCid (basicAccount party) extraArgs
 
     choice Probe_MaxWithdraw : Decimal
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         party : Party
         extraArgs : ExtraArgs
       controller caller
       do
         vault <- fetch vaultCid
-        maxWithdraw vault (basicAccount party) extraArgs
+        maxWithdraw vault priceCid (basicAccount party) extraArgs
 
     choice Probe_ConvertToAssets : Decimal
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         shares : Decimal
       controller caller
       do
         vault <- fetch vaultCid
-        convertToAssets vault shares
+        convertToAssets vault priceCid shares
 
     choice Probe_Run : Decimal
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         party : Party
         extraArgs : ExtraArgs
       controller caller
       do
         vault <- fetch vaultCid
-        maxRedeem vault (basicAccount party) extraArgs
+        maxRedeem vault priceCid (basicAccount party) extraArgs
 
 -- | Every read method's answer at one moment, for conformance tests.
 data Quote = Quote with
@@ -297,6 +301,7 @@ template QuoteProbe
     choice Probe_Quote : Quote
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         party : Party
         assets : Decimal
         shares : Decimal
@@ -304,14 +309,14 @@ template QuoteProbe
       controller caller
       do
         vault <- fetch vaultCid
-        toShares <- convertToShares vault assets
-        toAssets <- convertToAssets vault shares
-        depositPreview <- previewDeposit vault assets
-        mintPreview <- previewMint vault shares
-        withdrawPreview <- previewWithdraw vault assets
-        redeemPreview <- previewRedeem vault shares
-        depositMax <- maxDeposit vault (basicAccount party) extraArgs
-        mintMax <- maxMint vault (basicAccount party) extraArgs
-        withdrawMax <- maxWithdraw vault (basicAccount party) extraArgs
-        redeemMax <- maxRedeem vault (basicAccount party) extraArgs
+        toShares <- convertToShares vault priceCid assets
+        toAssets <- convertToAssets vault priceCid shares
+        depositPreview <- previewDeposit vault priceCid assets
+        mintPreview <- previewMint vault priceCid shares
+        withdrawPreview <- previewWithdraw vault priceCid assets
+        redeemPreview <- previewRedeem vault priceCid shares
+        depositMax <- maxDeposit vault priceCid (basicAccount party) extraArgs
+        mintMax <- maxMint vault priceCid (basicAccount party) extraArgs
+        withdrawMax <- maxWithdraw vault priceCid (basicAccount party) extraArgs
+        redeemMax <- maxRedeem vault priceCid (basicAccount party) extraArgs
         pure Quote with ..

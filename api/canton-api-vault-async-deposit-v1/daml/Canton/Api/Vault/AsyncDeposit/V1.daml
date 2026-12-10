@@ -1,0 +1,157 @@
+-- | Queued deposits: the depositor escrows the underlying, and is issued shares
+-- when the vault's executors fulfil the request.
+module Canton.Api.Vault.AsyncDeposit.V1 where
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2
+
+import Canton.Api.Vault.V1
+
+-- | An interface for queuing deposits. A vault implements it alongside `Vault`
+-- when deposits are fulfilled later rather than at once; its `Vault_Deposit`,
+-- `Vault_Mint`, `previewDeposit` and `previewMint` MUST then fail, and its
+-- `maxDeposit` and `maxMint` MUST return zero.
+--
+-- A request names its terms, and the vault publishes the allocations it needs
+-- to fund it as the token standard's `AllocationRequest`, whose settlement's
+-- executors MUST be the `AsyncView.executors`. The requester and the receiver
+-- MUST each be able to reject it, and the executors to withdraw it. The escrow
+-- MUST pay the vault's `custodian` account or an account of its
+-- `vaultRegistrar`, an allocation made for one request MUST settle no other,
+-- and the escrow's settlement deadline MUST be the request's deadline, after
+-- which the requester can withdraw it. A vault MUST NOT accept a request's
+-- funding at or after its `requestedBefore`, so no one funds a request knowing
+-- its price. A vault SHOULD settle only allocations created by the
+-- underlying's registry.
+--
+-- A vault may fill a request in parts. It MUST NOT fill a part for fewer shares
+-- than that part's share of the requester's minimum, and once the request's
+-- deadline has passed the requester MUST be able to take back the unfilled
+-- rest on their own, through `Vault_ReclaimDeposit`. How and when the
+-- executors fill requests is the vault's own; its `AsyncView` says when they
+-- are priced.
+--
+-- A vault implementing this interface MUST report its events through a
+-- `VaultEventLog`.
+interface VaultAsyncDeposit requires Vault where
+  viewtype AsyncView
+
+  -- | Units of the underlying the account has queued under the request id, as
+  -- the requests named in `extraArgs` show. A vault cannot look them up, so
+  -- one not named does not count, and one named twice counts once; naming one
+  -- that has ended fails. A request counts from when the vault accepts its
+  -- funding until it is filled, closed or past its deadline; the unfilled rest
+  -- of one filled in part counts until it is filled or returned.
+  pendingDepositRequest : RequestId -> Account -> ExtraArgs -> Update Decimal
+
+  vault_requestDepositImpl : ContractId VaultAsyncDeposit -> Vault_RequestDeposit -> Update Vault_RequestDepositResult
+  vault_requestDepositExtraObservers : Vault_RequestDeposit -> [Party]
+  vault_publicPendingDepositRequestImpl : ContractId VaultAsyncDeposit -> Vault_PublicPendingDepositRequest -> Update Decimal
+  vault_reclaimDepositImpl : ContractId VaultAsyncDeposit -> Vault_ReclaimDeposit -> Update Vault_ReclaimDepositResult
+
+  nonconsuming choice Vault_RequestDeposit : Vault_RequestDepositResult
+    -- ^ Queue a deposit of `assets` from `sender`, for shares issued to
+    -- `receiver` at the rate the vault's request pricing gives it.
+    with
+      label : Text
+        -- ^ The requester's label for the request, which the vault's events
+        -- name it by. Requesters SHOULD keep it unique among their open
+        -- requests.
+      assets : Decimal
+        -- ^ The units of the underlying to deposit.
+      sender : Account
+        -- ^ The account the escrow is funded from.
+      receiver : Account
+        -- ^ The account the shares are issued to.
+      minSharesOut : Optional Decimal
+        -- ^ The fewest shares the requester accepts for the whole request, or
+        -- `None` for any rate.
+      requestedAt : Time
+        -- ^ The time the requester made the request, as in the token
+        -- standard's `Transfer`. Implementations MUST fail if it is after the
+        -- ledger time.
+      requestedBefore : Time
+        -- ^ The time the request must be made and funded by; under
+        -- `period-close` pricing, the request is priced at the first price
+        -- whose `validFrom` is at or after it. Implementations MUST fail at or
+        -- after it.
+      deadline : Optional Time
+        -- ^ The requester's deadline, or `None` for `requestedBefore` plus the
+        -- vault's `settlementDeadlineWindow`. Implementations MUST fail one
+        -- later than that, or not after `requestedBefore`, and any deadline if
+        -- the vault's `requestDeadlineKey` is `"vault"`.
+      actors : [Party]
+        -- ^ The parties executing the request.
+        --
+        -- Implementations MUST check that these parties include those of
+        -- `sender`, to avoid unauthorized requests, unless a delegate
+        -- acts as the `Vault` interface describes.
+      extraArgs : ExtraArgs
+        -- ^ Additional context required in order to exercise the choice.
+    observer vault_requestDepositExtraObservers this arg
+    controller actors
+    do vault_requestDepositImpl this self arg
+
+  nonconsuming choice Vault_PublicPendingDepositRequest : Decimal
+    -- ^ `pendingDepositRequest`, for a party the vault is disclosed to.
+    --
+    -- Fetching a vault needs the authority of one of its stakeholders, so a
+    -- contract of another party, such as a vault with a request queued here,
+    -- reads it through this choice. The vault MAY refuse actors it has not
+    -- chosen to serve.
+    with
+      requestId : RequestId
+        -- ^ The request id to read.
+      account : Account
+        -- ^ The account whose queued underlying is read.
+      actors : [Party]
+        -- ^ The parties executing the read.
+      extraArgs : ExtraArgs
+        -- ^ The requests to count, as `pendingDepositRequest` takes them.
+    controller actors
+    do vault_publicPendingDepositRequestImpl this self arg
+
+  nonconsuming choice Vault_ReclaimDeposit : Vault_ReclaimDepositResult
+    -- ^ Return the underlying not yet filled of a request filled in part to the
+    -- account it was escrowed from, once the request's deadline has passed,
+    -- and end the request.
+    --
+    -- Implementations MUST fail before the deadline, and MUST return the
+    -- underlying to the request's `sender` account. A request never filled in
+    -- part has nothing to reclaim: its escrow is withdrawn with the token
+    -- standard's `Allocation_Withdraw`. A vault that never fills in parts MAY
+    -- always fail.
+    with
+      label : Text
+        -- ^ The requester's label for the request.
+      sender : Account
+        -- ^ The account the request's underlying was escrowed from.
+      actors : [Party]
+        -- ^ The parties executing the reclaim.
+        --
+        -- Implementations MUST check that these parties include those of
+        -- `sender`.
+      extraArgs : ExtraArgs
+        -- ^ The request, and the context the vault needs, as its API serves
+        -- them for the choice.
+    controller actors
+    do vault_reclaimDepositImpl this self arg
+
+-- | The result of `Vault_ReclaimDeposit`.
+data Vault_ReclaimDepositResult = Vault_ReclaimDepositResult with
+    assets : Decimal
+      -- ^ The units of the underlying returned.
+    holdingCids : [ContractId Holding]
+      -- ^ The holdings created for the sender, if the registry represents them
+      -- on-ledger.
+    meta : Metadata
+      -- ^ Additional metadata specific to the reclaim, used for extensibility.
+  deriving (Show, Eq, Serializable)
+
+-- | The result of `Vault_RequestDeposit`.
+data Vault_RequestDepositResult = Vault_RequestDepositResult with
+    requestId : RequestId
+      -- ^ The id the request is queued under.
+    meta : Metadata
+      -- ^ Additional metadata specific to the request, used for extensibility.
+  deriving (Show, Eq, Serializable)

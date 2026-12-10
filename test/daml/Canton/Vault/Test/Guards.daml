@@ -6,7 +6,7 @@ import DA.Foldable (forA_)
 import DA.Time (addRelTime, days, hours, microseconds, seconds)
 import Daml.Script
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 import Canton.Vault.Reference.V1
 import Canton.Vault.Reference.Share
 import Splice.Testing.Tokens.TestTokenV2.Holding (Token(..))
@@ -14,6 +14,7 @@ import Canton.Vault.Test.Deposit
 import Canton.Vault.Test.Limits (failsWith)
 import Canton.Vault.Test.MockToken
 import Canton.Vault.Test.Periods
+import Canton.Vault.Test.Prices
 
 import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.HoldingV2 qualified as V2
@@ -26,13 +27,13 @@ import Splice.TokenStandard.Utils
 rollRejectsDuplicatePoolHoldings : Script ()
 rollRejectsDuplicatePoolHoldings = script do
   f <- setupVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
   pool <- query @MockHolding f.custodian
   ds <- poolDisclosures f
   flows <- query @PeriodFlow f.registrar
   now <- getTime
   let dup = map (toInterfaceContractId . fst) pool
-  closed2 <- closePeriod f f.vaultTemplateCid
+  closed2 <- closePeriod f f.priceCid
   submitMustFail (actAs f.registrar <> discloseMany ds) do
     exerciseCmd closed2 ClosedPeriod_Open with
       flowCids = map fst flows
@@ -51,26 +52,23 @@ rollRejectsFlowsFromAnotherVault = script do
       custodian = basicAccount f.custodian
       underlyingInstrument = f.underlying
       shareInstrument = f.shares with id = "reference-2"
-      totalShares = 0.0
-      totalAssets = 0.0
-      accrual = None
       depositFeeBps = 0
       redeemFeeBps = 0
-      rateValidFrom = now
-      rateValidUntil = addRelTime now (hours 1)
       depositCap = None
       paused = False
       underlyingTransferFactory = f.registryCid
       pricing = PoolPricing
       priceLimits = wideLimits
 
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
-  _ <- deposit f sibling f.alice 500.0
+  siblingPrice <- submit (actAs [f.registrar, f.custodian]) do
+    createCmd (firstPrice "reference-2" f.registrar f.custodian [] 0.0 0.0 None now (addRelTime now (hours 1)))
+  _ <- deposit f f.priceCid f.alice 100.0
+  _ <- deposit (withVault f sibling) siblingPrice f.alice 500.0
 
   flows <- query @PeriodFlow f.registrar
   pool <- query @MockHolding f.custodian
   ds <- poolDisclosures f
-  closed3 <- closePeriod f f.vaultTemplateCid
+  closed3 <- closePeriod f f.priceCid
   submitMustFail (actAs f.registrar <> discloseMany ds) do
     exerciseCmd closed3 ClosedPeriod_Open with
       flowCids = map fst flows
@@ -81,8 +79,8 @@ rollRejectsFlowsFromAnotherVault = script do
 aFlowLeftOutOfARollCountsInTheNext : Script ()
 aFlowLeftOutOfARollCountsInTheNext = script do
   f <- setupVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
-  counted <- rollPeriod f f.vaultTemplateCid
+  _ <- deposit f f.priceCid f.alice 100.0
+  counted <- rollPeriod f f.priceCid
   _ <- deposit f counted f.alice 100.0
   stale <- query @PeriodFlow f.registrar
   pool <- query @MockHolding f.custodian
@@ -114,7 +112,7 @@ rollRejectsAPeriodEndingInThePast = script do
   pool <- query @MockHolding f.custodian
   ds <- poolDisclosures f
   now <- getTime
-  closed6 <- closePeriod f f.vaultTemplateCid
+  closed6 <- closePeriod f f.priceCid
   submitMustFail (actAs f.registrar <> discloseMany ds) do
     exerciseCmd closed6 ClosedPeriod_Open with
       flowCids = []
@@ -128,14 +126,15 @@ rollRejectsAPeriodEndingInThePast = script do
 actionsFailAfterThePeriodEnds : Script ()
 actionsFailAfterThePeriodEnds = script do
   f <- setupVault
-  Some vault <- queryContractId f.registrar f.vaultTemplateCid
-  setTime (addRelTime vault.rateValidUntil (microseconds (-1)))
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
-  ds <- disclosuresFor f f.vaultTemplateCid
+  Some price <- queryContractId f.registrar f.priceCid
+  setTime (addRelTime price.validUntil (microseconds (-1)))
+  _ <- deposit f f.priceCid f.alice 100.0
+  ds <- disclosuresFor f f.priceCid
   funds <- fund f f.alice 100.0
-  setTime vault.rateValidUntil
+  setTime price.validUntil
   failsWith "rate period is still open" =<< trySubmit (actAs f.alice <> discloseMany ds) do
-    exerciseCmd (toInterfaceContractId f.vaultTemplateCid : ContractId Vault) Vault_Deposit with
+    exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice
       assets = 100.0
       receiver = basicAccount f.alice
@@ -143,16 +142,32 @@ actionsFailAfterThePeriodEnds = script do
       actors = [f.alice]
       extraArgs = depositArgs f [funds]
 
+-- | A sibling vault's price, readable under the shared registrar, is not this vault's, so nothing is priced at it.
+anotherVaultsPriceIsRefused : Script ()
+anotherVaultsPriceIsRefused = script do
+  f <- setupVault
+  now <- getTime
+  siblingPrice <- submit (actAs [f.registrar, f.custodian]) do
+    createCmd (firstPrice "reference-2" f.registrar f.custodian [] 0.0 0.0 None now (addRelTime now (hours 1)))
+  ds <- disclosuresFor f siblingPrice
+  funds <- fund f f.alice 100.0
+  failsWith "price.vaultId" =<< trySubmit (actAs f.alice <> discloseMany ds) do
+    exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId siblingPrice
+      sender = basicAccount f.alice; assets = 100.0; receiver = basicAccount f.alice; minSharesOut = None
+      actors = [f.alice]; extraArgs = depositArgs f [funds]
+
 -- Amounts and caps
 --------------------
 
 depositOverTheCapIsRejected : Script ()
 depositOverTheCapIsRejected = script do
   f <- setupCappedVault 50.0
-  ds <- disclosuresFor f f.vaultTemplateCid
+  ds <- disclosuresFor f f.priceCid
   funds <- fund f f.alice 100.0
   submitMustFail (actAs f.alice <> discloseMany ds) do
-    exerciseCmd (toInterfaceContractId f.vaultTemplateCid : ContractId Vault) Vault_Deposit with
+    exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice
       assets = 100.0
       receiver = basicAccount f.alice
@@ -164,12 +179,14 @@ depositOverTheCapIsRejected = script do
 nonPositiveAmountsAreRejected : Script ()
 nonPositiveAmountsAreRejected = script do
   f <- setupVault
-  ds <- disclosuresFor f f.vaultTemplateCid
+  ds <- disclosuresFor f f.priceCid
   funds <- fund f f.alice 100.0
-  let vaultCid : ContractId Vault = toInterfaceContractId f.vaultTemplateCid
+  let vaultCid = f.vaultCid
+      priceCid = toInterfaceContractId f.priceCid
 
   submitMustFail (actAs f.alice <> discloseMany ds) do
     exerciseCmd vaultCid Vault_Mint with
+      priceCid
       sender = basicAccount f.alice
       shares = 0.0
       receiver = basicAccount f.alice
@@ -179,6 +196,7 @@ nonPositiveAmountsAreRejected = script do
 
   submitMustFail (actAs f.alice <> discloseMany ds) do
     exerciseCmd vaultCid Vault_Withdraw with
+      priceCid
       assets = 0.0
       owner = basicAccount f.alice
       receiver = basicAccount f.alice
@@ -188,6 +206,7 @@ nonPositiveAmountsAreRejected = script do
 
   submitMustFail (actAs f.alice <> discloseMany ds) do
     exerciseCmd vaultCid Vault_Redeem with
+      priceCid
       shares = 0.0
       owner = basicAccount f.alice
       receiver = basicAccount f.alice
@@ -200,14 +219,15 @@ depositMintingZeroSharesIsRejected : Script ()
 depositMintingZeroSharesIsRejected = script do
   -- A pool worth far more per share than the deposit on offer.
   f <- setupVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
   _ <- fund f f.custodian 1000000000.0
   passTime (days 1)
-  rolled <- rollPeriod f f.vaultTemplateCid
+  rolled <- rollPeriod f f.priceCid
   ds <- disclosuresFor f rolled
   funds <- fund f f.alice 0.0000000001
   submitMustFail (actAs f.alice <> discloseMany ds) do
-    exerciseCmd (toInterfaceContractId rolled : ContractId Vault) Vault_Deposit with
+    exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId rolled
       sender = basicAccount f.alice
       assets = 0.0000000001
       receiver = basicAccount f.alice
@@ -223,8 +243,8 @@ withdrawRequiresTheOwner : Script ()
 withdrawRequiresTheOwner = script do
   f <- setupVault
   mallory <- allocateParty "mallory"
-  first <- deposit f f.vaultTemplateCid f.alice 100.0
-  rolled <- rollPeriod f f.vaultTemplateCid
+  first <- deposit f f.priceCid f.alice 100.0
+  rolled <- rollPeriod f f.priceCid
   ds <- disclosuresFor f rolled
   pool <- query @MockHolding f.custodian
   poolDs <- poolDisclosures f
@@ -236,7 +256,8 @@ withdrawRequiresTheOwner = script do
       None -> abort "share disclosure not available"
 
   submitMustFail (actAs mallory <> discloseMany (ds <> poolDs <> shareDs)) do
-    exerciseCmd (toInterfaceContractId rolled : ContractId Vault) Vault_Withdraw with
+    exerciseCmd f.vaultCid Vault_Withdraw with
+      priceCid = toInterfaceContractId rolled
       assets = 50.0
       owner = basicAccount f.alice
       receiver = basicAccount mallory
@@ -253,15 +274,16 @@ withdrawRequiresTheOwner = script do
 redeemBeyondTheNamedHoldingsIsRejected : Script ()
 redeemBeyondTheNamedHoldingsIsRejected = script do
   f <- setupVault
-  first <- deposit f f.vaultTemplateCid f.alice 100.0
-  rolled <- rollPeriod f f.vaultTemplateCid
+  first <- deposit f f.priceCid f.alice 100.0
+  rolled <- rollPeriod f f.priceCid
   ds <- disclosuresFor f rolled
   pool <- query @MockHolding f.custodian
   poolDs <- poolDisclosures f
   aliceShares <- query @ShareHolding f.alice
 
   submitMustFail (actAs f.alice <> discloseMany (ds <> poolDs)) do
-    exerciseCmd (toInterfaceContractId rolled : ContractId Vault) Vault_Redeem with
+    exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId rolled
       shares = first.shares
       owner = basicAccount f.alice
       receiver = basicAccount f.alice
@@ -273,8 +295,8 @@ redeemBeyondTheNamedHoldingsIsRejected = script do
 lockedSharesCannotBeRedeemed : Script ()
 lockedSharesCannotBeRedeemed = script do
   f <- setupVault
-  first <- deposit f f.vaultTemplateCid f.alice 100.0
-  rolled <- rollPeriod f f.vaultTemplateCid
+  first <- deposit f f.priceCid f.alice 100.0
+  rolled <- rollPeriod f f.priceCid
   ds <- disclosuresFor f rolled
   pool <- query @MockHolding f.custodian
   poolDs <- poolDisclosures f
@@ -296,7 +318,8 @@ lockedSharesCannotBeRedeemed = script do
         meta = emptyMetadata
 
   submitMustFail (actAs f.alice <> discloseMany (ds <> poolDs)) do
-    exerciseCmd (toInterfaceContractId rolled : ContractId Vault) Vault_Redeem with
+    exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId rolled
       shares = first.shares
       owner = basicAccount f.alice
       receiver = basicAccount f.alice
@@ -307,10 +330,11 @@ lockedSharesCannotBeRedeemed = script do
 mintOverTheCapIsRejected : Script ()
 mintOverTheCapIsRejected = script do
   f <- setupCappedVault 50.0
-  ds <- disclosuresFor f f.vaultTemplateCid
+  ds <- disclosuresFor f f.priceCid
   funds <- fund f f.alice 100.0
   submitMustFail (actAs f.alice <> discloseMany ds) do
-    exerciseCmd (toInterfaceContractId f.vaultTemplateCid : ContractId Vault) Vault_Mint with
+    exerciseCmd f.vaultCid Vault_Mint with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice
       shares = 100.0
       receiver = basicAccount f.alice
@@ -321,7 +345,7 @@ mintOverTheCapIsRejected = script do
 rollRejectsLockedPoolHoldings : Script ()
 rollRejectsLockedPoolHoldings = script do
   f <- setupVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
 
   -- Re-issue the pool locked.
   pool <- query @MockHolding f.custodian
@@ -342,7 +366,7 @@ rollRejectsLockedPoolHoldings = script do
   lockedDs <- queryDisclosure f.custodian lockedCid
   flows <- query @PeriodFlow f.registrar
   now <- getTime
-  closed7 <- closePeriod f f.vaultTemplateCid
+  closed7 <- closePeriod f f.priceCid
   case lockedDs of
     None -> abort "disclosure not available"
     Some d -> submitMustFail (actAs f.registrar <> discloseMany [d]) do
@@ -355,8 +379,8 @@ rollRejectsLockedPoolHoldings = script do
 burningTheWrongInstrumentIsRejected : Script ()
 burningTheWrongInstrumentIsRejected = script do
   f <- setupVault
-  first <- deposit f f.vaultTemplateCid f.alice 100.0
-  rolled <- rollPeriod f f.vaultTemplateCid
+  first <- deposit f f.priceCid f.alice 100.0
+  rolled <- rollPeriod f f.priceCid
   ds <- disclosuresFor f rolled
   poolDs <- poolDisclosures f
   pool <- query @MockHolding f.custodian
@@ -373,7 +397,8 @@ burningTheWrongInstrumentIsRejected = script do
         meta = emptyMetadata
 
   submitMustFail (actAs f.alice <> discloseMany (ds <> poolDs)) do
-    exerciseCmd (toInterfaceContractId rolled : ContractId Vault) Vault_Redeem with
+    exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId rolled
       shares = first.shares
       owner = basicAccount f.alice
       receiver = basicAccount f.alice
@@ -385,7 +410,7 @@ burningTheWrongInstrumentIsRejected = script do
 redemptionReturningNothingIsRejected : Script ()
 redemptionReturningNothingIsRejected = script do
   f <- setupVault
-  _ <- deposit f f.vaultTemplateCid f.alice 1000.0
+  _ <- deposit f f.priceCid f.alice 1000.0
 
   -- The pool loses almost everything, so the next roll prices it far below par.
   pool <- query @MockHolding f.custodian
@@ -399,14 +424,15 @@ redemptionReturningNothingIsRejected = script do
         lock = None
         meta = emptyMetadata
 
-  rolled <- rollPeriod f f.vaultTemplateCid
+  rolled <- rollPeriod f f.priceCid
   ds <- disclosuresFor f rolled
   poolDs <- poolDisclosures f
   shrunk <- query @MockHolding f.custodian
   aliceShares <- query @ShareHolding f.alice
 
   submitMustFail (actAs f.alice <> discloseMany (ds <> poolDs)) do
-    exerciseCmd (toInterfaceContractId rolled : ContractId Vault) Vault_Redeem with
+    exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId rolled
       shares = 0.0000000001
       owner = basicAccount f.alice
       receiver = basicAccount f.alice
@@ -424,11 +450,12 @@ redemptionReturningNothingIsRejected = script do
 maxRedeemRejectsDuplicateShareHoldings : Script ()
 maxRedeemRejectsDuplicateShareHoldings = script do
   f <- setupVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
   aliceShares <- map fst <$> query @ShareHolding f.alice
   submitMustFail (actAs f.registrar) do
     createAndExerciseCmd (MaxRedeemProbe with caller = f.registrar) (Probe_Run with
       vaultCid = f.vaultCid
+      priceCid = toInterfaceContractId f.priceCid
       party = f.alice
       extraArgs = redeemArgs f [] (aliceShares <> aliceShares))
 
@@ -436,11 +463,12 @@ maxRedeemRejectsAnotherPartysHoldings : Script ()
 maxRedeemRejectsAnotherPartysHoldings = script do
   f <- setupVault
   bob <- allocateParty "bob"
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
   aliceShares <- map fst <$> query @ShareHolding f.alice
   submitMustFail (actAs f.registrar) do
     createAndExerciseCmd (MaxRedeemProbe with caller = f.registrar) (Probe_Run with
       vaultCid = f.vaultCid
+      priceCid = toInterfaceContractId f.priceCid
       party = bob
       extraArgs = redeemArgs f [] aliceShares)
 
@@ -448,7 +476,7 @@ maxRedeemRejectsAnotherPartysHoldings = script do
 maxRedeemRejectsTheWrongInstrument : Script ()
 maxRedeemRejectsTheWrongInstrument = script do
   f <- setupVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
   let other = V2.InstrumentId with admin = f.registrar; id = "vEUR"
   otherCid <- submit (actAs [f.alice, f.registrar]) do
     createCmd Token with
@@ -461,46 +489,44 @@ maxRedeemRejectsTheWrongInstrument = script do
   submitMustFail (actAs f.registrar) do
     createAndExerciseCmd (MaxRedeemProbe with caller = f.registrar) (Probe_Run with
       vaultCid = f.vaultCid
+      priceCid = toInterfaceContractId f.priceCid
       party = f.alice
       extraArgs = redeemArgs f [] [otherCid])
 
-maxRedeemRejectsALockedShareHolding : Script ()
-maxRedeemRejectsALockedShareHolding = script do
+maxRedeemLeavesOutALockedShareHolding : Script ()
+maxRedeemLeavesOutALockedShareHolding = script do
   f <- setupVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
   aliceShares <- query @ShareHolding f.alice
   forA_ aliceShares $ \(cid, _) -> submit (actAs [f.alice, f.registrar]) (archiveCmd cid)
-  lockedCid <- submit (actAs [f.alice, f.registrar]) do
-    createCmd Token with
-      holding = V2.HoldingView with
-        account = basicAccount f.alice
-        instrumentId = f.shares
-        amount = 100.0
-        lock = Some V2.Lock with
-          holders = [f.registrar]
-          expiresAt = None
-          expiresAfter = None
-          context = None
-        meta = emptyMetadata
-  submitMustFail (actAs f.registrar) do
+  let shareOf amount lock = submit (actAs [f.alice, f.registrar]) do
+        createCmd Token with
+          holding = V2.HoldingView with
+            account = basicAccount f.alice; instrumentId = f.shares; amount; lock; meta = emptyMetadata
+  lockedCid <- shareOf 60.0 (Some V2.Lock with holders = [f.registrar]; expiresAt = None; expiresAfter = None; context = None)
+  freeCid <- shareOf 40.0 None
+  m <- submit (actAs f.registrar) do
     createAndExerciseCmd (MaxRedeemProbe with caller = f.registrar) (Probe_Run with
       vaultCid = f.vaultCid
+      priceCid = toInterfaceContractId f.priceCid
       party = f.alice
-      extraArgs = redeemArgs f [] [lockedCid])
+      extraArgs = redeemArgs f [] [lockedCid, freeCid])
+  m === 40.0
 
 -- | Counting a redemption without its funding deposit would make the share count negative.
 rollRejectsNegativeShares : Script ()
 rollRejectsNegativeShares = script do
   f <- setupVault
-  first <- deposit f f.vaultTemplateCid f.alice 100.0
+  first <- deposit f f.priceCid f.alice 100.0
 
   -- Redeem inside the same period, so both flows are still open at the roll.
-  ds <- disclosuresFor f f.vaultTemplateCid
+  ds <- disclosuresFor f f.priceCid
   poolDs <- poolDisclosures f
   pool <- query @MockHolding f.custodian
   aliceShares <- map fst <$> query @ShareHolding f.alice
   _ <- submit (actAs f.alice <> discloseMany (ds <> poolDs)) do
-    exerciseCmd (toInterfaceContractId f.vaultTemplateCid : ContractId Vault) Vault_Redeem with
+    exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId f.priceCid
       shares = first.shares
       owner = basicAccount f.alice
       receiver = basicAccount f.alice
@@ -513,7 +539,7 @@ rollRejectsNegativeShares = script do
   emptied <- query @MockHolding f.custodian
   ds' <- poolDisclosures f
   now <- getTime
-  closed8 <- closePeriod f f.vaultTemplateCid
+  closed8 <- closePeriod f f.priceCid
   submitMustFail (actAs f.registrar <> discloseMany ds') do
     exerciseCmd closed8 ClosedPeriod_Open with
       flowCids = redemptions
@@ -524,19 +550,21 @@ rollRejectsNegativeShares = script do
 mintWithdrawAndRedeemFailAfterThePeriodEnds : Script ()
 mintWithdrawAndRedeemFailAfterThePeriodEnds = script do
   f <- setupVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
-  rolled <- rollPeriod f f.vaultTemplateCid
+  _ <- deposit f f.priceCid f.alice 100.0
+  rolled <- rollPeriod f f.priceCid
   ds <- disclosuresFor f rolled
   poolDs <- poolDisclosures f
   pool <- query @MockHolding f.custodian
   aliceShares <- map fst <$> query @ShareHolding f.alice
   funds <- fund f f.alice 100.0
-  let vaultCid : ContractId Vault = toInterfaceContractId rolled
+  let vaultCid = f.vaultCid
+      priceCid = toInterfaceContractId rolled
       poolCids = map (toInterfaceContractId . fst) pool
   passTime (hours 2)
 
   submitMustFail (actAs f.alice <> discloseMany (ds <> poolDs)) do
     exerciseCmd vaultCid Vault_Mint with
+      priceCid
       sender = basicAccount f.alice
       shares = 10.0
       receiver = basicAccount f.alice
@@ -546,6 +574,7 @@ mintWithdrawAndRedeemFailAfterThePeriodEnds = script do
 
   submitMustFail (actAs f.alice <> discloseMany (ds <> poolDs)) do
     exerciseCmd vaultCid Vault_Withdraw with
+      priceCid
       assets = 10.0
       owner = basicAccount f.alice
       receiver = basicAccount f.alice
@@ -555,6 +584,7 @@ mintWithdrawAndRedeemFailAfterThePeriodEnds = script do
 
   submitMustFail (actAs f.alice <> discloseMany (ds <> poolDs)) do
     exerciseCmd vaultCid Vault_Redeem with
+      priceCid
       shares = 10.0
       owner = basicAccount f.alice
       receiver = basicAccount f.alice
@@ -566,7 +596,7 @@ mintWithdrawAndRedeemFailAfterThePeriodEnds = script do
 rollRejectsPoolHoldingsOutsideTheCustodianAccount : Script ()
 rollRejectsPoolHoldingsOutsideTheCustodianAccount = script do
   f <- setupVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
   -- Measured first, since the custodian observes both accounts.
   pool <- query @MockHolding f.custodian
   ds <- poolDisclosures f
@@ -579,7 +609,7 @@ rollRejectsPoolHoldingsOutsideTheCustodianAccount = script do
   outsideD <- case outsideDs of
     Some d -> pure d
     None -> abort "holding disclosure not available"
-  closed9 <- closePeriod f f.vaultTemplateCid
+  closed9 <- closePeriod f f.priceCid
   submitMustFail (actAs f.registrar <> discloseMany (ds <> [outsideD])) do
     exerciseCmd closed9 ClosedPeriod_Open with
       flowCids = map fst flows
@@ -590,7 +620,7 @@ rollRejectsPoolHoldingsOutsideTheCustodianAccount = script do
 rollRejectsAHoldingItsRegistryDidNotSign : Script ()
 rollRejectsAHoldingItsRegistryDidNotSign = script do
   f <- setupVault
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
   pool <- query @MockHolding f.custodian
   ds <- poolDisclosures f
   mallory <- allocateParty "mallory"
@@ -599,7 +629,7 @@ rollRejectsAHoldingItsRegistryDidNotSign = script do
     forger = mallory; holding = (sample.holding with amount = 1000000.0); observers = [f.registrar, f.custodian]
   flows <- query @PeriodFlow f.registrar
   now <- getTime
-  closed <- closePeriod f f.vaultTemplateCid
+  closed <- closePeriod f f.priceCid
   failsWith "pool holding is signed by its registry" =<< trySubmit (actAs f.registrar <> discloseMany ds) do
     exerciseCmd closed ClosedPeriod_Open with
       flowCids = map fst flows
@@ -623,7 +653,7 @@ template ForgedHolding
 burningFromAnotherAccountIsRejected : Script ()
 burningFromAnotherAccountIsRejected = script do
   f <- setupVault
-  first <- deposit f f.vaultTemplateCid f.alice 100.0
+  first <- deposit f f.priceCid f.alice 100.0
   let other = V2.Account with owner = Some f.alice; provider = None; id = "sub"
   otherCid <- submit (actAs [f.alice, f.registrar]) do
     createCmd Token with
@@ -634,13 +664,14 @@ burningFromAnotherAccountIsRejected = script do
         lock = None
         meta = emptyMetadata
 
-  rolled <- rollPeriod f f.vaultTemplateCid
+  rolled <- rollPeriod f f.priceCid
   ds <- disclosuresFor f rolled
   poolDs <- poolDisclosures f
   pool <- query @MockHolding f.custodian
 
   submitMustFail (actAs f.alice <> discloseMany (ds <> poolDs)) do
-    exerciseCmd (toInterfaceContractId rolled : ContractId Vault) Vault_Redeem with
+    exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId rolled
       shares = 10.0
       owner = basicAccount f.alice
       receiver = basicAccount f.alice
@@ -653,17 +684,18 @@ payoutTakesOnlyTheHoldingsItNeeds : Script ()
 payoutTakesOnlyTheHoldingsItNeeds = script do
   f <- setupVault
   bob <- allocateParty "bob"
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
-  _ <- deposit f f.vaultTemplateCid bob 100.0
+  _ <- deposit f f.priceCid f.alice 100.0
+  _ <- deposit f f.priceCid bob 100.0
   pool <- query @MockHolding f.custodian
   spare <- case pool of
     [_, (cid, _)] -> pure cid
     _ -> abort "expected two pool holdings"
-  ds <- disclosuresFor f f.vaultTemplateCid
+  ds <- disclosuresFor f f.priceCid
   poolDs <- poolDisclosures f
   bobShares <- map fst <$> query @ShareHolding bob
   _ <- submit (actAs bob <> discloseMany (ds <> poolDs)) do
-    exerciseCmd (toInterfaceContractId f.vaultTemplateCid : ContractId Vault) Vault_Redeem with
+    exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId f.priceCid
       shares = 1.0
       owner = basicAccount bob
       receiver = basicAccount bob
@@ -683,6 +715,7 @@ callerNamedFactoryCannotFakeADeposit = script do
     createCmd ForgedFactory with owner = mallory; claimedAdmin = f.underlyingAdmin; drain = None
   submitMustFail (actAs mallory <> discloseMany ds) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount mallory
       assets = 1000.0
       receiver = basicAccount mallory
@@ -695,8 +728,8 @@ callerNamedFactoryCannotDrainThePool : Script ()
 callerNamedFactoryCannotDrainThePool = script do
   f <- setupVault
   mallory <- allocateParty "mallory"
-  _ <- deposit f f.vaultTemplateCid f.alice 10000.0
-  _ <- deposit f f.vaultTemplateCid mallory 1.0
+  _ <- deposit f f.priceCid f.alice 10000.0
+  _ <- deposit f f.priceCid mallory 1.0
   pool <- query @MockHolding f.custodian
   poolDs <- poolDisclosures f
   let poolCids = map (toInterfaceContractId . fst) pool
@@ -705,10 +738,11 @@ callerNamedFactoryCannotDrainThePool = script do
       owner = mallory
       claimedAdmin = f.underlyingAdmin
       drain = Some (f.registryCid, poolCids, 10001.0)
-  ds <- disclosuresFor f f.vaultTemplateCid
+  ds <- disclosuresFor f f.priceCid
   malloryShares <- map fst <$> query @ShareHolding mallory
   _ <- submit (actAs mallory <> discloseMany (ds <> poolDs)) do
     exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId f.priceCid
       shares = 0.5
       owner = basicAccount mallory
       receiver = basicAccount mallory
@@ -726,12 +760,12 @@ callerNamedFactoryCannotDrainThePool = script do
 mergedFlowsRollTheSame : Script ()
 mergedFlowsRollTheSame = script do
   f <- setupVault
-  forA_ [100.0, 50.0, 25.0] $ \amount -> deposit f f.vaultTemplateCid f.alice amount
+  forA_ [100.0, 50.0, 25.0] $ \amount -> deposit f f.priceCid f.alice amount
   first :: rest <- map fst <$> query @PeriodFlow f.registrar
   _ <- submit f.registrar (exerciseCmd first PeriodFlow_Merge with flowCids = rest)
   merged <- map snd <$> query @PeriodFlow f.registrar
   map (\flow -> (flow.assetsDelta, flow.sharesDelta)) merged === [(175.0, 175.0)]
-  rolled <- rollPeriod f f.vaultTemplateCid
+  rolled <- rollPeriod f f.priceCid
   Some vault <- queryContractId f.registrar rolled
   (vault.totalShares, vault.totalAssets) === (175.0, 175.0)
 
@@ -747,20 +781,17 @@ mergeRefusesAnotherVaultsFlow = script do
       custodian = basicAccount f.custodian
       underlyingInstrument = f.underlying
       shareInstrument = f.shares with id = "reference-2"
-      totalShares = 0.0
-      totalAssets = 0.0
-      accrual = None
       depositFeeBps = 0
       redeemFeeBps = 0
-      rateValidFrom = now
-      rateValidUntil = addRelTime now (hours 1)
       depositCap = None
       paused = False
       underlyingTransferFactory = f.registryCid
       pricing = PoolPricing
       priceLimits = wideLimits
-  _ <- deposit f f.vaultTemplateCid f.alice 100.0
-  _ <- deposit f sibling f.alice 500.0
+  siblingPrice <- submit (actAs [f.registrar, f.custodian]) do
+    createCmd (firstPrice "reference-2" f.registrar f.custodian [] 0.0 0.0 None now (addRelTime now (hours 1)))
+  _ <- deposit f f.priceCid f.alice 100.0
+  _ <- deposit (withVault f sibling) siblingPrice f.alice 500.0
   flows <- query @PeriodFlow f.registrar
   [ours] <- pure [cid | (cid, flow) <- flows, flow.vaultId == "reference-1"]
   let theirs = [cid | (cid, flow) <- flows, flow.vaultId == "reference-2"]

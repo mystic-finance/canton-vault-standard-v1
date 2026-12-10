@@ -11,9 +11,9 @@ import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.HoldingV2
 import Splice.Api.Token.AllocationRequestV2
 
-import Canton.Vault.V1
-import Canton.Vault.AsyncDeposit.V1
-import Canton.Vault.AsyncRedeem.V1
+import Canton.Api.Vault.V1
+import Canton.Api.Vault.AsyncDeposit.V1
+import Canton.Api.Vault.AsyncRedeem.V1
 import Canton.Vault.Testing.V1.Harness
 import Canton.Vault.Testing.V1.Read
 
@@ -32,24 +32,29 @@ contextFor d = \case
   Withdraw {owner} -> d.exit owner
   Redeem {owner} -> d.exit owner
 
-command : ContractId Vault -> [Party] -> ExtraArgs -> Step -> Commands VaultActionResult
-command v actors extraArgs = \case
-  Deposit {..} -> exerciseCmd v Vault_Deposit with assets; sender; receiver; minSharesOut = limit; actors; extraArgs
-  Mint {..} -> exerciseCmd v Vault_Mint with shares; sender; receiver; maxAssetsIn = limit; actors; extraArgs
-  Withdraw {..} -> exerciseCmd v Vault_Withdraw with assets; owner; receiver; maxSharesIn = limit; actors; extraArgs
-  Redeem {..} -> exerciseCmd v Vault_Redeem with shares; owner; receiver; minAssetsOut = limit; actors; extraArgs
+command : ContractId Vault -> ContractId VaultPrice -> [Party] -> ExtraArgs -> Step -> Commands VaultActionResult
+command v priceCid actors extraArgs = \case
+  Deposit {..} -> exerciseCmd v Vault_Deposit with priceCid; assets; sender; receiver; minSharesOut = limit; actors; extraArgs
+  Mint {..} -> exerciseCmd v Vault_Mint with priceCid; shares; sender; receiver; maxAssetsIn = limit; actors; extraArgs
+  Withdraw {..} -> exerciseCmd v Vault_Withdraw with priceCid; assets; owner; receiver; maxSharesIn = limit; actors; extraArgs
+  Redeem {..} -> exerciseCmd v Vault_Redeem with priceCid; shares; owner; receiver; minAssetsOut = limit; actors; extraArgs
 
 perform : Deployment -> [Party] -> Step -> Script (Either SubmitError VaultActionResult)
-perform d actors action = do
+perform d actors action = d.price >>= \priceCid -> performAt d priceCid [] actors action
+
+-- | An action at the price named, which may not be the vault's own, with more contracts disclosed.
+performAt : Deployment -> ContractId VaultPrice -> [Disclosure] -> [Party] -> Step -> Script (Either SubmitError VaultActionResult)
+performAt d priceCid extra actors action = do
   p <- contextFor d action
   v <- d.vault
-  trySubmit (actAs actors <> discloseMany p.disclosures) (command v actors p.extraArgs action)
+  trySubmit (actAs actors <> discloseMany (p.disclosures <> extra)) (command v priceCid actors p.extraArgs action)
 
 performTree : Deployment -> [Party] -> Step -> Script (Either SubmitError (VaultActionResult, TransactionTree))
 performTree d actors action = do
   p <- contextFor d action
   v <- d.vault
-  trySubmitResultAndTree (actAs actors <> discloseMany p.disclosures) (command v actors p.extraArgs action)
+  priceCid <- d.price
+  trySubmitResultAndTree (actAs actors <> discloseMany p.disclosures) (command v priceCid actors p.extraArgs action)
 
 -- | Whether the suite can complete a deposit through the vault itself.
 depositsByVault : Deployment -> Bool
@@ -67,6 +72,22 @@ data Requested = Requested with
     allocationRequests : [(ContractId AllocationRequest, AllocationRequestView)]
     trees : [TransactionTree]
 
+-- | When a request says it was made, the time it must be made and funded by, and its deadline.
+data Times = Times with
+    requestedAt : Time
+    requestedBefore : Time
+    deadline : Optional Time
+  deriving (Eq, Show)
+
+-- | A wallet's times: made now, and made and funded before the current price's period ends, with the vault's deadline.
+walletTimes : Deployment -> Script Times
+walletTimes d = do
+  now <- getTime
+  p <- d.price
+  queryInterfaceContractId d.reader p >>= \case
+    Some price -> pure Times with requestedAt = now; requestedBefore = price.validUntil; deadline = None
+    None -> abort "the reader cannot see the vault's price"
+
 -- | The allocation requests the party sees that `act` created.
 publishedBy : Party -> Script a -> Script (a, [(ContractId AllocationRequest, AllocationRequestView)])
 publishedBy party act = do
@@ -77,25 +98,40 @@ publishedBy party act = do
 
 requestDeposit : Deployment -> Party -> Account -> Account -> Text -> Decimal -> Optional Decimal -> Script (Either SubmitError Requested)
 requestDeposit d party sender receiver label assets minSharesOut = do
+  times <- walletTimes d
+  requestDepositAt d times party sender receiver label assets minSharesOut
+
+requestDepositAt : Deployment -> Times -> Party -> Account -> Account -> Text -> Decimal -> Optional Decimal -> Script (Either SubmitError Requested)
+requestDepositAt d times party sender receiver label assets minSharesOut = do
   p <- d.entry sender
   v <- d.vault
   (r, published) <- publishedBy party $ trySubmitResultAndTree (actAs party <> discloseMany p.disclosures) do
     exerciseCmd (coerceContractId v : ContractId VaultAsyncDeposit) Vault_RequestDeposit with
       label; assets; sender; receiver; minSharesOut; actors = [party]; extraArgs = p.extraArgs
+      requestedAt = times.requestedAt; requestedBefore = times.requestedBefore; deadline = times.deadline
   pure $ (\(result, tree) -> Requested with requester = party; label; requestId = result.requestId; allocationRequests = published; trees = [tree]) <$> r
 
 requestRedeem : Deployment -> Party -> Account -> Account -> Text -> Decimal -> Optional Decimal -> Script (Either SubmitError Requested)
 requestRedeem d party owner receiver label shares minAssetsOut = do
+  times <- walletTimes d
+  requestRedeemAt d times party owner receiver label shares minAssetsOut
+
+requestRedeemAt : Deployment -> Times -> Party -> Account -> Account -> Text -> Decimal -> Optional Decimal -> Script (Either SubmitError Requested)
+requestRedeemAt d times party owner receiver label shares minAssetsOut = do
   p <- d.exit owner
   v <- d.vault
   (r, published) <- publishedBy party $ trySubmitResultAndTree (actAs party <> discloseMany p.disclosures) do
     exerciseCmd (coerceContractId v : ContractId VaultAsyncRedeem) Vault_RequestRedeem with
       label; shares; owner; receiver; minAssetsOut; actors = [party]; extraArgs = p.extraArgs
+      requestedAt = times.requestedAt; requestedBefore = times.requestedBefore; deadline = times.deadline
   pure $ (\(result, tree) -> Requested with requester = party; label; requestId = result.requestId; allocationRequests = published; trees = [tree]) <$> r
 
 -- | Every allocation the request asks of its own parties, made as their wallets would, then accepted by the vault.
 fundRequest : Queue -> Requested -> Script [TransactionTree]
-fundRequest q r = do
+fundRequest q r = succeeded "accepting a request's funding" =<< tryFundRequest q r
+
+tryFundRequest : Queue -> Requested -> Script (Either SubmitError [TransactionTree])
+tryFundRequest q r = do
   allocations <- fmap concat $ forA r.allocationRequests $ \(_, v) ->
     forA v.allocations $ \spec -> case spec.authorizer.owner of
       Some owner -> q.allocate owner spec v.settlement

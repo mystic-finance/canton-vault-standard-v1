@@ -6,7 +6,7 @@ module Canton.Vault.Test.Reports where
 import DA.Optional (optionalToList)
 import Daml.Script
 
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.EventLog.V1
 
 -- | The arguments of every exercise of the choice in the tree.
 exercisesOf : forall t c r. (Template t, Choice t c r) => TransactionTree -> [c]
@@ -16,6 +16,17 @@ exercisesIn : forall t c r. (Template t, Choice t c r) => TreeEvent -> [c]
 exercisesIn (CreatedEvent _) = []
 exercisesIn (ExercisedEvent e) =
   optionalToList (fromAnyChoice @t @c e.argument) <> concatMap (exercisesIn @t @c @r) e.childEvents
+
+-- | The event without its batch id, which the executors choose.
+unbatched : VaultEvent -> VaultEvent
+unbatched = \case
+  Deposited a s f ps pa r _ -> Deposited a s f ps pa r None
+  Withdrew a s f ps pa r _ -> Withdrew a s f ps pa r None
+  other -> other
+
+-- | A batch id no other fill of the vault's has: when it is settled, and the requests in it.
+batchId : Time -> [Text] -> Text
+batchId t requests = show t <> " " <> mconcat (map (<> ";") requests)
 
 -- | Every event a vault reported in the tree.
 vaultReports : TransactionTree -> [VaultEventLog_Report]

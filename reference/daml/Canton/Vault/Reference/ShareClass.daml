@@ -1,0 +1,139 @@
+-- | Share classes: vaults that issue one share instrument, priced from one valuation of their combined assets.
+module Canton.Vault.Reference.ShareClass where
+
+import DA.Action (when)
+import DA.Foldable (forA_)
+import DA.List (sort)
+import DA.Time (RelTime)
+
+import Canton.Api.Vault.V1
+import Canton.Vault.Reference.Queue (openQueued)
+import Canton.Vault.Reference.QueuedDeposit qualified as QD
+import Canton.Vault.Reference.QueuedRedeem qualified as QR
+import Canton.Vault.Reference.V1
+
+import Splice.TokenStandard.Utils
+
+-- | An oracle's valuation of a share class: one share's price in each member's underlying, at one time.
+template ClassValuation
+  with
+    oracle : Party
+    vaultRegistrar : Party
+    classId : Text
+    pricesPerShare : [(Text, Decimal)]
+      -- ^ The price of one share in each member's underlying, by vault id.
+    effectiveAt : Time
+    attestationId : Text
+  where
+    signatory oracle
+    observer vaultRegistrar
+
+    choice ClassValuation_Use : ClassValuation
+      -- ^ Consume the valuation, so no roll uses it twice.
+      controller vaultRegistrar
+      do pure this
+
+-- | Vaults that issue one share instrument, instant or queued, each period opened together from one valuation.
+template ShareClass
+  with
+    classId : Text
+    vaultRegistrar : Party
+    custodianOwners : [Party]
+      -- ^ The owners of every member's custodian account, who sign each member's price.
+    members : [Text]
+      -- ^ The ids of the vaults in the class.
+    oracle : Party
+      -- ^ The party whose valuations price the class.
+    maxAge : RelTime
+      -- ^ The oldest a valuation may be when a roll uses it.
+  where
+    signatory vaultRegistrar, custodianOwners
+
+    ensure oracle /= vaultRegistrar
+
+    nonconsuming choice ShareClass_Open : [ContractId ReferencePrice]
+      -- ^ Open every member's next period from one valuation, counting the shares all of them issued.
+      with
+        closed : [ClosedMember]
+        flowCids : [ContractId PeriodFlow]
+        valuationCid : ContractId ClassValuation
+        validUntil : Time
+      controller vaultRegistrar
+      do openClass this True closed flowCids valuationCid validUntil
+
+    nonconsuming choice ShareClass_OpenBeyondLimits : [ContractId ReferencePrice]
+      -- ^ Open the members' next periods at prices outside their limits, on the custodians' word as well.
+      with
+        closed : [ClosedMember]
+        flowCids : [ContractId PeriodFlow]
+        valuationCid : ContractId ClassValuation
+        validUntil : Time
+      controller vaultRegistrar, custodianOwners
+      do openClass this False closed flowCids valuationCid validUntil
+
+-- | Each member's next price from one valuation, held within the member's limits or not.
+openClass : ShareClass -> Bool -> [ClosedMember] -> [ContractId PeriodFlow] -> ContractId ClassValuation -> Time -> Update [ContractId ReferencePrice]
+openClass ShareClass {classId, members, oracle, maxAge} withinLimits closedMembers flowCids valuationCid validUntil = do
+  now <- getTime
+  require "period ends in the future" (validUntil > now)
+  closed <- forA closedMembers closing
+  require "every member is opened, once" (sort (map (.price.vaultId) closed) == sort members)
+  forA_ closed $ \c -> require' ("vault.pricing", c.pricing) isEqualR ("class pricing", ClassPricing classId)
+  let terms c = (c.price.totalShares, c.price.rate.accrual)
+  shares <- case closed of
+    first :: rest | all ((== terms first) . terms) rest -> pure first.price.totalShares
+    _ -> fail "the members' prices agree on the shares and accrual"
+  flows <- forA flowCids $ \cid -> do
+    flow <- fetch cid
+    require "the flow is a member's" (flow.vaultId `elem` members)
+    archive cid
+    pure flow
+  let total = shares + sum (map (.sharesDelta) flows)
+  v <- exercise valuationCid ClassValuation_Use
+  require' ("valuation.oracle", v.oracle) isEqualR ("oracle", oracle)
+  require' ("valuation.classId", v.classId) isEqualR ("classId", classId)
+  let input = PriceInput with authority = oracle; subject = classId; effectiveAt = v.effectiveAt; attestationId = v.attestationId
+  forA closed $ \c -> do
+    requireFresh maxAge c.price v.effectiveAt now
+    pricePerShare <- case lookup c.price.vaultId v.pricesPerShare of
+      Some pps -> pure pps
+      None -> fail "the valuation prices every member"
+    assets <- attestedAssets pricePerShare total
+    let next = nextPrice c.price total assets [input] now validUntil
+    when withinLimits (requirePriceWithinLimits c.priceLimits c.price next)
+    c.open next
+
+-- | A member's closed period, by the kind of vault it is.
+data ClosedMember
+  = InstantMember (ContractId ClosedPeriod)
+  | QueuedDepositMember (ContractId QD.ClosedQueuedPeriod)
+  | QueuedRedeemMember with
+      closedCid : ContractId QR.ClosedQueuedRedeemPeriod
+      allotments : [(Int, Decimal)]
+        -- ^ The share of each earlier period's unfilled redemptions the new period fills, the oldest first.
+  deriving (Eq, Show, Serializable)
+
+-- | What the class's roll needs of a closed member, and how that kind of vault opens its next price.
+data Closing = Closing with
+  pricing : Pricing
+  priceLimits : PriceLimits
+  price : ReferencePrice
+  open : ReferencePrice -> Update (ContractId ReferencePrice)
+
+-- | Ends a member's closed period, for the class to open the next.
+closing : ClosedMember -> Update Closing
+closing member = case member of
+  InstantMember cid -> do
+    c <- fetch cid
+    archive cid
+    pure Closing with pricing = c.vault.pricing; priceLimits = c.vault.priceLimits; price = c.price; open = create
+  QueuedDepositMember cid -> do
+    c <- fetch cid
+    archive cid
+    pure Closing with pricing = c.vault.pricing; priceLimits = c.vault.priceLimits; price = c.price; open = openQueued
+  QueuedRedeemMember {closedCid, allotments} -> do
+    c <- fetch closedCid
+    archive closedCid
+    pure Closing with
+      pricing = c.vault.pricing; priceLimits = c.vault.priceLimits; price = c.price
+      open = \next -> QR.openWithAllotments c.vault next allotments

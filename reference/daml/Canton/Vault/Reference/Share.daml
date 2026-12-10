@@ -3,7 +3,10 @@ module Canton.Vault.Reference.Share
   ( ShareHolding
   , mintShares
   , burnShares
+  , isLocked
   ) where
+
+import DA.Time (isLedgerTimeLT)
 
 import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.HoldingV2 qualified as V2
@@ -30,10 +33,19 @@ burnShares instrumentId account amount holdingCid = do
   holding <- fetch holdingCid
   require' ("holding.instrumentId", holding.holding.instrumentId) isEqualR ("expected", instrumentId)
   require' ("holding.account", holding.holding.account) isEqualR ("expected", account)
-  require "holding is unlocked" (holding.holding.lock == None)
+  locked <- isLocked holding.holding
+  require "holding is unlocked" (not locked)
   require' ("holding.amount", holding.holding.amount) isGreaterOrEqualR ("burn amount", amount)
   archive holdingCid
   let change = holding.holding.amount - amount
   if change > 0.0
     then Some <$> mintShares instrumentId account change
     else pure None
+
+-- | Whether a holding's lock still binds: one whose `expiresAt` hasn't passed, or that has none.
+isLocked : V2.HoldingView -> Update Bool
+isLocked holding = case holding.lock of
+  None -> pure False
+  Some lock -> case lock.expiresAt of
+    None -> pure True
+    Some deadline -> isLedgerTimeLT deadline

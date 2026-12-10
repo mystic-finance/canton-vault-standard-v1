@@ -5,11 +5,11 @@ import DA.Assert ((===))
 import DA.Time (addRelTime, hours)
 import Daml.Script
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 import Canton.Vault.Reference.V1
 import Canton.Vault.Test.Deposit
 import Canton.Vault.Test.MockToken
-import Canton.Vault.Test.Periods (rollPeriod)
+import Canton.Vault.Test.Periods (disclosuresFor, rollPeriod)
 import Splice.TokenStandard.Utils (basicAccount)
 
 -- | A donation after the attacker's first share can cost the next depositor, but never pays: the attacker loses at
@@ -24,6 +24,7 @@ donationBeforeTheFirstDepositNeverPays = script do
   attackerFunds <- fund f f.alice 0.0000000001
   attackerResult <- submit (actAs f.alice <> discloseMany disclosures) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice
       assets = 0.0000000001
       receiver = basicAccount f.alice
@@ -42,7 +43,7 @@ donationBeforeTheFirstDepositNeverPays = script do
       Some d' -> pure d'
       None -> abort "pool holding disclosure not available"
   now <- getTime
-  closed12 <- closePeriod f f.vaultTemplateCid
+  closed12 <- closePeriod f f.priceCid
   -- A price this far above the last needs the custodian's agreement too.
   rolledCid <- submit (actAs [f.registrar, f.custodian] <> discloseMany poolDisclosures) do
     exerciseCmd closed12 ClosedPeriod_OpenBeyondLimits with
@@ -54,15 +55,12 @@ donationBeforeTheFirstDepositNeverPays = script do
   Some rolled <- queryContractId f.registrar rolledCid
   rolled.totalAssets === 1000.0000000001
 
-  rolledDisclosure <- queryDisclosure f.registrar rolledCid
-  registry <- queryDisclosure f.underlyingAdmin f.registryTemplateCid
-  rolledDisclosures <- case (rolledDisclosure, registry) of
-    (Some v, Some r) -> pure [v, r]
-    _ -> abort "disclosures not available"
+  rolledDisclosures <- disclosuresFor f rolledCid
 
   victimFunds <- fund f victim 1500.0
   victimResult <- submit (actAs victim <> discloseMany rolledDisclosures) do
-    exerciseCmd (toInterfaceContractId rolledCid : ContractId Vault) Vault_Deposit with
+    exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId rolledCid
       sender = basicAccount victim
       assets = 1500.0
       receiver = basicAccount victim
@@ -72,7 +70,8 @@ donationBeforeTheFirstDepositNeverPays = script do
 
   worth <- submit f.registrar do
     createAndExerciseCmd (MaxRedeemProbe with caller = f.registrar) (Probe_Run with
-      vaultCid = toInterfaceContractId rolledCid
+      vaultCid = f.vaultCid
+      priceCid = toInterfaceContractId rolledCid
       party = victim
       extraArgs = redeemArgs f [] (map fromInterfaceContractId victimResult.holdingCids))
   worth === victimResult.shares
@@ -81,11 +80,13 @@ donationBeforeTheFirstDepositNeverPays = script do
   counted <- rollPeriod f rolledCid
   backing <- submit f.registrar do
     createAndExerciseCmd (MaxRedeemProbe with caller = f.registrar) (Probe_ConvertToAssets with
-      vaultCid = toInterfaceContractId counted
+      vaultCid = f.vaultCid
+      priceCid = toInterfaceContractId counted
       shares = victimResult.shares)
   attackerBacking <- submit f.registrar do
     createAndExerciseCmd (MaxRedeemProbe with caller = f.registrar) (Probe_ConvertToAssets with
-      vaultCid = toInterfaceContractId counted
+      vaultCid = f.vaultCid
+      priceCid = toInterfaceContractId counted
       shares = attackerResult.shares)
   (victimResult.shares, backing, attackerBacking) === (0.0000000002, 1250.0000000001, 625.0)
   let victimLoss = 1500.0 - backing

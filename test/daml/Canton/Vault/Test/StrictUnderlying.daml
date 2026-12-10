@@ -5,7 +5,7 @@ import DA.Assert ((===))
 import DA.TextMap qualified as TextMap
 import Daml.Script
 
-import Canton.Vault.V1
+import Canton.Api.Vault.V1
 import Canton.Vault.Reference.Share
 import Canton.Vault.Test.Deposit
 import Canton.Vault.Test.MockToken
@@ -23,7 +23,8 @@ setupStrict = do
   Some strictD <- queryDisclosure f.underlyingAdmin strictCid
   strict <- repin f (toInterfaceContractId strictCid) strictD
   Some vaultD <- queryDisclosure strict.registrar strict.vaultTemplateCid
-  pure (strict, [vaultD, strictD])
+  Some priceD <- queryDisclosure strict.registrar strict.priceCid
+  pure (strict, [vaultD, priceD, strictD])
 
 -- | The standing preapproval a vault's custodian holds from launch.
 custodianPreapproval : Fixture -> Script (ContractId MockPreapproval, Disclosure)
@@ -47,6 +48,7 @@ depositWithPreapproval f ds = do
   funds <- fund f f.alice 100.0
   submit (actAs f.alice <> discloseMany (ds <> [preD])) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice
       assets = 100.0
       receiver = basicAccount f.alice
@@ -67,6 +69,7 @@ depositWithoutAPreapprovalIsRefused = script do
   funds <- fund f f.alice 100.0
   submitMustFail (actAs f.alice <> discloseMany ds) do
     exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount f.alice
       assets = 100.0
       receiver = basicAccount f.alice
@@ -78,13 +81,14 @@ redeemCompletesWhenTheRegistryWantsTheReceiver : Script ()
 redeemCompletesWhenTheRegistryWantsTheReceiver = script do
   (f, ds) <- setupStrict
   first <- depositWithPreapproval f ds
-  rolled <- rollPeriod f f.vaultTemplateCid
+  rolled <- rollPeriod f f.priceCid
   rolledDs <- disclosuresFor f rolled
   poolDs <- poolDisclosures f
   pool <- query @MockHolding f.custodian
   shares <- map fst <$> query @ShareHolding f.alice
-  result <- submit (actAs f.alice <> discloseMany (take 1 rolledDs <> drop 1 ds <> poolDs)) do
-    exerciseCmd (toInterfaceContractId rolled : ContractId Vault) Vault_Redeem with
+  result <- submit (actAs f.alice <> discloseMany (take 2 rolledDs <> drop 2 ds <> poolDs)) do
+    exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId rolled
       shares = first.shares
       owner = basicAccount f.alice
       receiver = basicAccount f.alice
@@ -99,13 +103,14 @@ redeemToAnAbsentReceiverIsRefused = script do
   (f, ds) <- setupStrict
   bob <- allocateParty "bob"
   first <- depositWithPreapproval f ds
-  rolled <- rollPeriod f f.vaultTemplateCid
+  rolled <- rollPeriod f f.priceCid
   rolledDs <- disclosuresFor f rolled
   poolDs <- poolDisclosures f
   pool <- query @MockHolding f.custodian
   shares <- map fst <$> query @ShareHolding f.alice
-  submitMustFail (actAs f.alice <> discloseMany (take 1 rolledDs <> drop 1 ds <> poolDs)) do
-    exerciseCmd (toInterfaceContractId rolled : ContractId Vault) Vault_Redeem with
+  submitMustFail (actAs f.alice <> discloseMany (take 2 rolledDs <> drop 2 ds <> poolDs)) do
+    exerciseCmd f.vaultCid Vault_Redeem with
+      priceCid = toInterfaceContractId rolled
       shares = first.shares
       owner = basicAccount f.alice
       receiver = basicAccount bob

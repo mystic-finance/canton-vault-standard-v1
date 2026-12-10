@@ -1,43 +1,57 @@
 -- | Properties of `VaultAsyncDeposit` and `VaultAsyncRedeem`, and of the events a vault with a queue must report.
 module Canton.Vault.Testing.V1.Queued where
 
-import DA.Action (when)
+import DA.Action (void, when)
 import DA.Assert ((===))
+import DA.Either (isLeft)
 import DA.Foldable (forA_)
 import DA.List (dedup, head)
+import DA.Optional (isSome)
+import DA.Text (parseDecimal)
 import DA.TextMap qualified as TextMap
-import DA.Time (addRelTime, microseconds)
+import DA.Time (addRelTime, microseconds, seconds)
 import Daml.Script
 
 import Splice.Api.Token.AllocationRequestV2
 
-import Canton.Vault.V1
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.V1
+import Canton.Api.Vault.AsyncDeposit.V1
+import Canton.Api.Vault.AsyncRedeem.V1
+import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Testing.V1.Flow
 import Canton.Vault.Testing.V1.Harness
-import Canton.Vault.Testing.V1.Quote (ulp)
+import Canton.Vault.Testing.V1.Quote (down, ulp, up)
 import Canton.Vault.Testing.V1.Read
 
 -- | Runs the body for each queued direction of a new plain vault: `True` for deposits, `False` for redemptions.
 eachQueuedDirection : Harness -> (Deployment -> Queue -> Bool -> Script ()) -> Script ()
-eachQueuedDirection h body = do
-  found <- h.deploy plainConfig
+eachQueuedDirection = eachQueuedDirectionOf plainConfig
+
+-- | Runs the body for each direction the vault, deployed with the configuration, queues, on a fresh vault each.
+eachQueuedDirectionOf : VaultConfig -> Harness -> (Deployment -> Queue -> Bool -> Script ()) -> Script ()
+eachQueuedDirectionOf config h body = do
+  found <- h.deploy config
   case found of
-    None -> skip (h.name <> " offers no plain vault")
+    None -> skip (h.name <> " offers no vault configured as " <> show config)
     Some d -> case d.queue of
       None -> skip (h.name <> " queues neither direction")
       Some q -> do
         when q.deposits (body d q True)
         when q.redemptions do
-          fresh <- h.deploy plainConfig
+          fresh <- h.deploy config
           forA_ fresh $ \d' -> forA_ d'.queue $ \q' -> body d' q' False
 
--- | A request in the direction, from Alice's basic account to the receiver's.
+-- | A request in the direction, from Alice's basic account to the receiver's, at a wallet's times.
 requestIn : Deployment -> Bool -> Party -> Party -> Text -> Decimal -> Optional Decimal -> Script (Either SubmitError Requested)
-requestIn d deposits requester receiver label amount minimum =
+requestIn d deposits requester receiver label amount minimum = do
+  times <- walletTimes d
+  requestInAt d deposits times requester receiver label amount minimum
+
+requestInAt : Deployment -> Bool -> Times -> Party -> Party -> Text -> Decimal -> Optional Decimal -> Script (Either SubmitError Requested)
+requestInAt d deposits times requester receiver label amount minimum =
   if deposits
-    then requestDeposit d requester (basic requester) (basic receiver) label amount minimum
-    else requestRedeem d requester (basic requester) (basic receiver) label amount minimum
+    then requestDepositAt d times requester (basic requester) (basic receiver) label amount minimum
+    else requestRedeemAt d times requester (basic requester) (basic receiver) label amount minimum
 
 -- | Gives the party what a request in the direction escrows: underlying for a deposit, shares for a redemption.
 provide : Deployment -> Bool -> Party -> Decimal -> Script ()
@@ -72,25 +86,111 @@ queuedDirectionsHaveNoInstantPath h = eachQueuedDirection h $ \d _ deposits -> d
     refused "an instant withdrawal" =<< perform d [alice] (Withdraw 1.0 me me None)
     refused "an instant redemption" =<< perform d [alice] (Redeem 1.0 me me None)
 
--- | A request publishes allocation requests under the vault's executors, committed until the end of its period
--- plus the window, and the vault says when requests are priced, when their fee is fixed and how they share a shortfall.
+-- | A request's allocations name the executors and the window's end, and the view states the vault's request keys.
 requestsPublishTheirTerms : Harness -> Script ()
 requestsPublishTheirTerms h = eachQueuedDirection h $ \d _ deposits -> do
   alice <- allocateParty "alice"
   provide d deposits alice 50.0
-  v <- viewOf d
+  times <- walletTimes d
   async <- asyncViewOf d deposits
   assertMsg "the async view says when requests are priced" (TextMap.member requestPricingKey async.meta.values)
   assertMsg "the async view says when a request's fee is fixed" (TextMap.member requestFeeKey async.meta.values)
   assertMsg "the async view says how requests share a shortfall" (TextMap.member fillOrderKey async.meta.values)
-  r <- succeeded "a request" =<< requestIn d deposits alice alice "terms" 50.0 None
+  assertMsg "the async view says whose deadline a request takes" (TextMap.member requestDeadlineKey async.meta.values)
+  r <- succeeded "a request" =<< requestInAt d deposits times alice alice "terms" 50.0 None
   assertMsg "the request publishes an allocation request" (r.allocationRequests /= [])
-  let deadline = addRelTime v.rateValidUntil async.settlementDeadlineWindow
+  let deadline = addRelTime times.requestedBefore async.settlementDeadlineWindow
   forA_ r.allocationRequests $ \(_, ar) -> do
     assertMsg "the settlement's executors are the vault's" (sameParties ar.settlement.executors async.executors)
     forA_ ar.allocations $ \spec -> case spec.settlementDeadline of
       Some t -> assertMsg ("committed until " <> show deadline <> ", not " <> show t) (t == deadline)
       None -> abort "an allocation is requested with no deadline"
+
+-- | The vault checks a request's times and deadline, and commits its escrow until an earlier deadline it allows.
+requestTimesAreChecked : Harness -> Script ()
+requestTimesAreChecked h = eachQueuedDirection h $ \d _ deposits -> do
+  alice <- allocateParty "alice"
+  provide d deposits alice 50.0
+  async <- asyncViewOf d deposits
+  base <- walletTimes d
+  now <- getTime
+  let latest = addRelTime base.requestedBefore async.settlementDeadlineWindow
+      attempt label times = requestInAt d deposits times alice alice label 10.0 None
+  refused "a request whose requestedAt is after the ledger time" =<< attempt "early" (base with requestedAt = addRelTime now (seconds 1))
+  refused "a request made at its requestedBefore" =<< attempt "late" (base with requestedBefore = now)
+  refused "a deadline past the vault's window" =<< attempt "long" (base with deadline = Some (addRelTime latest (microseconds 1)))
+  refused "a deadline not after the requestedBefore" =<< attempt "short" (base with deadline = Some base.requestedBefore)
+  let chosen = addRelTime base.requestedBefore (microseconds 1)
+  if TextMap.lookup requestDeadlineKey async.meta.values == Some "vault"
+    then refused "a requester's deadline at a vault that sets them" =<< attempt "chosen" (base with deadline = Some chosen)
+    else do
+      r <- succeeded "a request with an earlier deadline" =<< attempt "chosen" (base with deadline = Some chosen)
+      forA_ r.allocationRequests $ \(_, ar) -> forA_ ar.allocations $ \spec ->
+        assertMsg ("committed until " <> show chosen <> ", not " <> show spec.settlementDeadline) (spec.settlementDeadline == Some chosen)
+
+-- | A vault that sets every deadline says so, refuses any a requester sets, and commits escrow to the window's end.
+vaultSetDeadlinesRefuseTheRequesters : Harness -> Script ()
+vaultSetDeadlinesRefuseTheRequesters h = eachQueuedDirectionOf (plainConfig with vaultSetsDeadline = True) h $ \d _ deposits -> do
+  alice <- allocateParty "alice"
+  provide d deposits alice 50.0
+  async <- asyncViewOf d deposits
+  TextMap.lookup requestDeadlineKey async.meta.values === Some "vault"
+  base <- walletTimes d
+  let latest = addRelTime base.requestedBefore async.settlementDeadlineWindow
+      attempt label times = requestInAt d deposits times alice alice label 10.0 None
+  refused "an earlier deadline" =<< attempt "earlier" (base with deadline = Some (addRelTime base.requestedBefore (microseconds 1)))
+  refused "the vault's own deadline, set by the requester" =<< attempt "same" (base with deadline = Some latest)
+  r <- succeeded "a request with no deadline" =<< attempt "none" base
+  forA_ r.allocationRequests $ \(_, ar) -> forA_ ar.allocations $ \spec ->
+    assertMsg ("committed until " <> show latest <> ", not " <> show spec.settlementDeadline) (spec.settlementDeadline == Some latest)
+
+-- | Every fill's fee is at most the one the view showed at the request, with or without a fee rule.
+fillFeesStayWithinTheirCap : Harness -> Script ()
+fillFeesStayWithinTheirCap h = forA_ [False, True] $ \byRule -> do
+  let fees = plainConfig with depositFeeBps = 100; mintFeeBps = 100; withdrawFeeBps = 100; redeemFeeBps = 100; feeByRule = byRule
+  eachQueuedDirectionOf fees h $ \d q deposits -> do
+    async <- asyncViewOf d deposits
+    when byRule (TextMap.lookup requestFeeKey async.meta.values === Some "rule")
+    alice <- allocateParty "alice"
+    provide d deposits alice 40.0
+    v <- viewOf d
+    let capBps = intToDecimal (if deposits then v.depositFeeBps else v.redeemFeeBps)
+    r <- succeeded "a request" =<< requestIn d deposits alice alice "capped" 40.0 None
+    _ <- fundRequest q r
+    trees <- q.fill
+    let fills = [e | e <- eventsOf v (reportsIn trees), isFill e]
+    assertMsg "the request is filled" (fills /= [])
+    forA_ fills $ \case
+      Deposited {assets, fee} ->
+        assertMsg ("a fee of " <> show fee <> " on " <> show assets <> " is within the cap") (fee <= up assets capBps 10000.0)
+      Withdrew {assets, fee} ->
+        assertMsg ("a fee of " <> show fee <> " on " <> show (assets + fee) <> " is within the cap") (fee <= up (assets + fee) capBps 10000.0)
+      _ -> pure ()
+
+-- | A vault declaring a minimum request refuses a smaller one and accepts one of exactly that size.
+requestsBelowTheMinimumAreRefused : Harness -> Script ()
+requestsBelowTheMinimumAreRefused h = eachQueuedDirectionOf (plainConfig with minRequest = Some 10.0) h $ \d _ deposits -> do
+  alice <- allocateParty "alice"
+  provide d deposits alice 50.0
+  async <- asyncViewOf d deposits
+  (parseDecimal =<< TextMap.lookup minRequestKey async.meta.values) === Some 10.0
+  refused "a request below the minimum" =<< requestIn d deposits alice alice "below" (10.0 - ulp) None
+  () <$ (succeeded "a request of the minimum" =<< requestIn d deposits alice alice "minimum" 10.0 None)
+
+-- | A vault refuses a request's funding at or after its `requestedBefore`, so no one funds a request knowing its price.
+requestsAreFundedBeforeTheirRequestedBefore : Harness -> Script ()
+requestsAreFundedBeforeTheirRequestedBefore h = eachQueuedDirection h $ \d q deposits -> do
+  alice <- allocateParty "alice"
+  provide d deposits alice 20.0
+  base <- walletTimes d
+  now <- getTime
+  let soon = addRelTime now (seconds 1)
+  late <- succeeded "a request" =<< requestInAt d deposits (base with requestedBefore = soon) alice alice "late" 10.0 None
+  setTime soon
+  refused "funding at the request's requestedBefore" =<< tryFundRequest q late
+  times <- walletTimes d
+  onTime <- succeeded "a request" =<< requestInAt d deposits times alice alice "on time" 10.0 None
+  () <$ (succeeded "funding before the request's requestedBefore" =<< tryFundRequest q onTime)
 
 -- | The requester and the receiver each decline through the allocation request, and the executors withdraw it;
 -- each ends the request, reported as cancelled or rejected with nothing having been queued.
@@ -143,6 +243,44 @@ minimumsAreHonoured h = eachQueuedDirection h $ \d q deposits -> do
   receivedBy d deposits alice >>= (=== before)
   pendingOf d q deposits r.requestId (basic alice) >>= (=== 40.0)
 
+-- | Each fill names a batch no other transaction shares, and the price and fee its amounts follow from.
+fillsNameTheirPriceAndBatch : Harness -> Script ()
+fillsNameTheirPriceAndBatch h = eachQueuedDirection h $ \d q deposits -> do
+  alice <- allocateParty "alice"
+  bob <- allocateParty "bob"
+  provide d deposits alice 40.0
+  provide d deposits bob 10.0
+  a <- succeeded "a request" =<< requestIn d deposits alice alice "priced-a" 40.0 None
+  b <- succeeded "a request" =<< requestIn d deposits bob bob "priced-b" 10.0 None
+  _ <- fundRequest q a
+  _ <- fundRequest q b
+  trees <- q.fill
+  v <- viewOf d
+  let perTransaction = [[e | e <- eventsOf v (reportsIn [t]), isFill e] | t <- trees]
+      batches = [dedup [x | e <- es, Some x <- [batchOf e]] | es <- perTransaction]
+  assertMsg "both requests are filled" (length (concat perTransaction) >= 2)
+  forA_ (concat perTransaction) $ \case
+    Deposited {assets, shares, fee, priceShares, priceAssets, batch} -> do
+      assertMsg "a fill names its batch" (isSome batch)
+      shares === down (assets - fee) priceShares priceAssets
+    Withdrew {assets, shares, fee, priceShares, priceAssets, batch} -> do
+      assertMsg "a fill names its batch" (isSome batch)
+      assets === down shares priceAssets priceShares - fee
+    _ -> pure ()
+  assertMsg ("no batch spans two transactions: " <> show batches) (length (concat batches) == length (dedup (concat batches)))
+
+isFill : VaultEvent -> Bool
+isFill = \case
+  Deposited {fromRequest = Some _} -> True
+  Withdrew {fromRequest = Some _} -> True
+  _ -> False
+
+batchOf : VaultEvent -> Optional Text
+batchOf = \case
+  Deposited {batch} -> batch
+  Withdrew {batch} -> batch
+  _ -> None
+
 -- | A direction's requests take the id `0` all or none, and two sharing another id are filled together, at one rate.
 requestIdsKeepTheirPromise : Harness -> Script ()
 requestIdsKeepTheirPromise h = eachQueuedDirection h $ \d q deposits -> do
@@ -190,6 +328,48 @@ shortfallsFollowTheFillOrder h = eachQueuedDirection h $ \d q deposits -> do
         assertMsg (order <> " leaves " <> show expected <> " queued, not " <> show left) (left == expected)
     _ -> skip (h.name <> " declares no fill order to check, or can't run short")
 
+-- | R4: the rest of a request filled in part goes back, after the request's deadline and not before, to the account
+-- it was escrowed from, through the direction's reclaim choice, and the request ends.
+partlyFilledRestsAreReclaimed : Harness -> Script ()
+partlyFilledRestsAreReclaimed h = eachQueuedDirection h $ \d q deposits -> case (q.shortfall, q.reclaim) of
+  (Some runShort, Some reclaim) -> do
+    alice <- allocateParty "alice"
+    let me = basic alice
+    provide d deposits alice 10.0
+    r <- succeeded "a request" =<< requestIn d deposits alice alice "partly" 10.0 None
+    funded <- fundRequest q r
+    _ <- runShort 4.0
+    left <- pendingOf d q deposits r.requestId me
+    if left <= 0.0 || left >= 10.0 then skip "the shortfall filled the request whole or not at all" else do
+      v <- viewOf d
+      let ref = RequestRef r.requestId "partly"
+          events = eventsOf v (reportsIn (r.trees <> funded))
+          attempt = do
+            p <- reclaim me "partly"
+            vaultCid <- d.vault
+            trySubmitTree (actAs alice <> discloseMany p.disclosures) $ if deposits
+              then void $ exerciseCmd (coerceContractId vaultCid : ContractId VaultAsyncDeposit) Vault_ReclaimDeposit with
+                label = "partly"; sender = me; actors = [alice]; extraArgs = p.extraArgs
+              else void $ exerciseCmd (coerceContractId vaultCid : ContractId VaultAsyncRedeem) Vault_ReclaimRedeem with
+                label = "partly"; owner = me; actors = [alice]; extraArgs = p.extraArgs
+      case [t | DepositRequested x _ t <- events, x == ref] <> [t | RedeemRequested x _ t <- events, x == ref] of
+        [] -> abort "the vault reported no accepted request with its deadline"
+        deadline :: _ -> do
+          before <- receivedBy d (not deposits) alice
+          now <- getTime
+          when (now < deadline) do
+            setTime (addRelTime deadline (microseconds (-1)))
+            early <- attempt
+            assertMsg "the rest is reclaimed before the request's deadline" (isLeft early)
+          setTime deadline
+          _ <- succeeded "reclaiming the rest after the deadline" =<< attempt
+          back <- (\x -> x - before) <$> receivedBy d (not deposits) alice
+          assertMsg ("a reclaim returns " <> show back <> ", not the " <> show left <> " left") (back == left)
+          pendingOf d q deposits r.requestId me >>= (=== 0.0)
+          again <- attempt
+          assertMsg "the rest is reclaimed twice" (isLeft again)
+  _ -> skip (h.name <> " can't run short, or never fills a request in part")
+
 -- What a request still has queued at `now`, from the vault's events alone.
 rebuilt : Time -> RequestRef -> [VaultEvent] -> Decimal
 rebuilt now ref events
@@ -198,7 +378,8 @@ rebuilt now ref events
   where
     requested = [a | DepositRequested r a _ <- events, r == ref] <> [s | RedeemRequested r s _ <- events, r == ref]
     deadlines = [t | DepositRequested r _ t <- events, r == ref] <> [t | RedeemRequested r _ t <- events, r == ref]
-    fills = [a | Deposited a _ (Some r) <- events, r == ref] <> [s | Withdrew _ s (Some r) <- events, r == ref]
+    fills = [a | Deposited {assets = a, fromRequest = Some r} <- events, r == ref]
+         <> [s | Withdrew {shares = s, fromRequest = Some r} <- events, r == ref]
     closes = [a | RequestClosed r a _ <- events, r == ref]
 
 -- | Everything queued under the id, from the events alone.
@@ -210,8 +391,8 @@ refsOf = \case
   DepositRequested r _ _ -> [r]
   RedeemRequested r _ _ -> [r]
   RequestClosed r _ _ -> [r]
-  Deposited _ _ (Some r) -> [r]
-  Withdrew _ _ (Some r) -> [r]
+  Deposited {fromRequest = Some r} -> [r]
+  Withdrew {fromRequest = Some r} -> [r]
   _ -> []
 
 -- | R7: a wallet rebuilds what Alice has queued from the vault's events alone, and gets what the pending methods

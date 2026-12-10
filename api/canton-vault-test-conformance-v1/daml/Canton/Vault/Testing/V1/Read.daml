@@ -12,10 +12,10 @@ import Daml.Script
 import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.HoldingV2
 
-import Canton.Vault.V1
-import Canton.Vault.AsyncDeposit.V1
-import Canton.Vault.AsyncRedeem.V1
-import Canton.Vault.EventLog.V1
+import Canton.Api.Vault.V1
+import Canton.Api.Vault.AsyncDeposit.V1
+import Canton.Api.Vault.AsyncRedeem.V1
+import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Testing.V1.Harness
 
 -- | One read method and its arguments.
@@ -44,22 +44,23 @@ template Reader
     choice Reader_Read : Decimal
       with
         vaultCid : ContractId Vault
+        priceCid : ContractId VaultPrice
         method : Method
         extraArgs : ExtraArgs
       controller reader
       do
         vault <- fetch vaultCid
         case method of
-          ConvertToShares a -> convertToShares vault a
-          ConvertToAssets s -> convertToAssets vault s
-          PreviewDeposit a -> previewDeposit vault a
-          PreviewMint s -> previewMint vault s
-          PreviewWithdraw a -> previewWithdraw vault a
-          PreviewRedeem s -> previewRedeem vault s
-          MaxDeposit account -> maxDeposit vault account extraArgs
-          MaxMint account -> maxMint vault account extraArgs
-          MaxWithdraw account -> maxWithdraw vault account extraArgs
-          MaxRedeem account -> maxRedeem vault account extraArgs
+          ConvertToShares a -> convertToShares vault priceCid a
+          ConvertToAssets s -> convertToAssets vault priceCid s
+          PreviewDeposit a -> previewDeposit vault priceCid a
+          PreviewMint s -> previewMint vault priceCid s
+          PreviewWithdraw a -> previewWithdraw vault priceCid a
+          PreviewRedeem s -> previewRedeem vault priceCid s
+          MaxDeposit account -> maxDeposit vault priceCid account extraArgs
+          MaxMint account -> maxMint vault priceCid account extraArgs
+          MaxWithdraw account -> maxWithdraw vault priceCid account extraArgs
+          MaxRedeem account -> maxRedeem vault priceCid account extraArgs
           PendingDeposit rid account -> do
             queued <- fetch (coerceContractId vaultCid : ContractId VaultAsyncDeposit)
             pendingDepositRequest queued rid account extraArgs
@@ -71,10 +72,14 @@ noArgs : ExtraArgs
 noArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
 
 tryRead : Deployment -> Method -> ExtraArgs -> Script (Either SubmitError Decimal)
-tryRead d method extraArgs = do
+tryRead d method extraArgs = d.price >>= \priceCid -> tryReadAt d priceCid method extraArgs
+
+-- | Reads the vault's method at the price named, which may not be the vault's own.
+tryReadAt : Deployment -> ContractId VaultPrice -> Method -> ExtraArgs -> Script (Either SubmitError Decimal)
+tryReadAt d priceCid method extraArgs = do
   vaultCid <- d.vault
   trySubmit (actAs d.reader) do
-    createAndExerciseCmd (Reader with reader = d.reader) Reader_Read with vaultCid; method; extraArgs
+    createAndExerciseCmd (Reader with reader = d.reader) Reader_Read with vaultCid; priceCid; method; extraArgs
 
 readVault : Deployment -> Method -> ExtraArgs -> Script Decimal
 readVault d method extraArgs = tryRead d method extraArgs >>= \case
@@ -88,6 +93,14 @@ viewOf d = do
   queryInterfaceContractId d.reader vaultCid >>= \case
     Some v -> pure v
     None -> abort "the reader cannot see the vault"
+
+-- | The vault's current price, as its endpoint would serve it.
+priceViewOf : Deployment -> Script VaultPriceView
+priceViewOf d = do
+  priceCid <- d.price
+  queryInterfaceContractId d.reader priceCid >>= \case
+    Some p -> pure p
+    None -> abort "the reader cannot see the vault's price"
 
 basic : Party -> Account
 basic p = Account with owner = Some p; provider = None; id = ""

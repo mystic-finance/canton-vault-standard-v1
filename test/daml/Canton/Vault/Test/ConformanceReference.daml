@@ -2,17 +2,19 @@
 -- queued-redemption vaults.
 module Canton.Vault.Test.ConformanceReference where
 
-import DA.Action (void)
-import DA.Foldable (forA_)
+import DA.Action (void, when)
+import DA.Foldable (forA_, maximum)
 import DA.List (dedup, head, sort, (!!))
-import DA.Optional (fromSome)
+import DA.Optional (fromSome, isNone, isSome)
 import DA.TextMap qualified as TextMap
+import DA.Time (RelTime, addRelTime, seconds)
 import Daml.Script
 
-import Canton.Vault.V1 (Vault)
+import Canton.Api.Vault.V1 (Vault, VaultPrice)
 import Canton.Vault.Reference.Math (assetsToShares)
 import Canton.Vault.Reference.QueuedDeposit qualified as Q
 import Canton.Vault.Reference.QueuedRedeem qualified as R
+import Canton.Vault.Reference.Queue qualified as R
 import Canton.Vault.Reference.Share
 import Canton.Vault.Reference.V1
 import Canton.Vault.Test.CrossAdminSettlement (Registry(..), tokenArgs)
@@ -24,7 +26,7 @@ import Canton.Vault.Test.QueuedDeposit qualified as QD
 import Canton.Vault.Test.QueuedRedeem qualified as QR
 import Canton.Vault.Test.AttestedRedeem qualified as AR
 import Canton.Vault.Testing.V1.Harness
-import Canton.Vault.Testing.V1.Queued (shortfallsFollowTheFillOrder)
+import Canton.Vault.Testing.V1.Queued (partlyFilledRestsAreReclaimed, shortfallsFollowTheFillOrder)
 import Canton.Vault.Testing.V1.Suite qualified as Suite
 
 import Splice.Api.Token.MetadataV1
@@ -40,13 +42,26 @@ referenceInstant : Harness
 referenceInstant = Harness with
   name = "the reference instant vault"
   deploy = \config ->
-    if config.depositFeeBps /= config.mintFeeBps || config.withdrawFeeBps /= config.redeemFeeBps then pure None
+    if config.depositFeeBps /= config.mintFeeBps || config.withdrawFeeBps /= config.redeemFeeBps || isSome config.minRequest
+      || config.feeByRule || config.vaultSetsDeadline then pure None
     else Some . instantDeployment <$> setupVaultFees config.depositFeeBps config.redeemFeeBps config.accrual config.depositCap
 
 currentReference : Fixture -> Script (ContractId ReferenceVault)
 currentReference f = do
   vaults <- query @ReferenceVault f.registrar
   pure (head [cid | (cid, v) <- vaults, v.vaultRegistrar == f.registrar, v.vaultId == "reference-1"])
+
+currentPrice : Fixture -> Script (ContractId ReferencePrice)
+currentPrice f = do
+  prices <- query @ReferencePrice f.registrar
+  pure (head [cid | (cid, p) <- prices, p.vaultRegistrar == f.registrar, p.vaultId == "reference-1"])
+
+-- | Moves time to a second before the price's period ends, so a roll a second later closes it at its end.
+toPeriodEnd : Party -> ContractId ReferencePrice -> Script ()
+toPeriodEnd registrar priceCid = do
+  Some p <- queryContractId registrar priceCid
+  t <- getTime
+  when (t < p.validUntil) (setTime (addRelTime p.validUntil (seconds (-1))))
 
 -- | The holdings of the instrument in the account, with their disclosures.
 mockHoldings : V2.InstrumentId -> V2.Account -> Script [(ContractId MockHolding, Disclosure)]
@@ -62,22 +77,23 @@ shareHoldings instrument account = case account.owner of
   None -> pure []
   Some owner -> do
     held <- query @ShareHolding owner
-    forA [cid | (cid, t) <- held, t.holding.account == account, t.holding.instrumentId == instrument, t.holding.lock == None] $ \cid ->
+    forA [cid | (cid, t) <- held, t.holding.account == account, t.holding.instrumentId == instrument] $ \cid ->
       (cid,) . fromSome <$> queryDisclosure owner cid
 
 instantDeployment : Fixture -> Deployment
 instantDeployment f = Deployment with
   reader = f.registrar
   vault = toInterfaceContractId <$> currentReference f
+  price = toInterfaceContractId <$> currentPrice f
   fund = \party amount -> void (D.fund f party amount)
   entry = \account -> do
-    ds <- disclosuresFor f =<< currentReference f
+    ds <- disclosuresFor f =<< currentPrice f
     funds <- mockHoldings f.underlying account
     pure Prepared with
       extraArgs = depositArgs f (map (toInterfaceContractId . fst) funds)
       disclosures = ds <> map snd funds
   exit = \account -> do
-    ds <- disclosuresFor f =<< currentReference f
+    ds <- disclosuresFor f =<< currentPrice f
     pool <- query @MockHolding f.custodian
     poolDs <- poolDisclosures f
     held <- shareHoldings f.shares account
@@ -85,7 +101,9 @@ instantDeployment f = Deployment with
       extraArgs = redeemArgs f (map (toInterfaceContractId . fst) pool) (map fst held)
       disclosures = ds <> poolDs <> map snd held
   nextPeriod = do
-    _ <- rollPeriod f =<< currentReference f
+    priceCid <- currentPrice f
+    toPeriodEnd f.registrar priceCid
+    _ <- rollPeriod f priceCid
     pure []
   changeValue = Some $ \factor -> do
     pool <- query @MockHolding f.custodian
@@ -95,6 +113,7 @@ instantDeployment f = Deployment with
       void (D.fund f f.custodian (total * factor))
   queue = None
   issue = None
+  lockShares = Some (lockTokens f.registrar f.shares)
 
 -- Queued vaults
 -----------------
@@ -105,6 +124,26 @@ tokensOf party instrument = do
   held <- query @Token party
   pure [ (cid, t.holding.amount) | (cid, t) <- held, t.holding.instrumentId == instrument
        , t.holding.account.owner == Some party, t.holding.lock == None ]
+
+-- | The test tokens of the instrument in the party's basic account, locked ones included.
+allTokensOf : Party -> V2.InstrumentId -> Script [(ContractId Token, Decimal)]
+allTokensOf party instrument = do
+  held <- query @Token party
+  pure [(cid, t.holding.amount) | (cid, t) <- held, t.holding.instrumentId == instrument, t.holding.account.owner == Some party]
+
+-- | Re-issues the party's unlocked tokens of the instrument under a lock its admin holds for a year.
+lockTokens : Party -> V2.InstrumentId -> Party -> Optional Time -> Optional RelTime -> Script ()
+lockTokens admin instrument party expiresAt expiresAfter = do
+  held <- tokensOf party instrument
+  forA_ held $ \(cid, amount) -> submit (actAs [party, admin]) $
+    archiveCmd cid *> createCmd Token with
+      holding = V2.HoldingView with
+        account = V2.Account with owner = Some party; provider = None; id = ""
+        instrumentId = instrument
+        amount
+        lock = Some V2.Lock with
+          holders = [admin]; expiresAt; expiresAfter; context = Some "conformance"
+        meta = emptyMetadata
 
 disclosed : Party -> [ContractId Token] -> Script [Disclosure]
 disclosed party cids = forA cids $ \cid -> fromSome <$> queryDisclosure party cid
@@ -128,11 +167,11 @@ allocateOn usd shares party spec settlement = do
   QD.allocateWith registry party spec settlement inputs
 
 -- | An instant exit's context on a test-token vault: the account's shares and the custodian's pool.
-tokenExit : Registry -> Registry -> Party -> V2.InstrumentId -> V2.InstrumentId -> Disclosure -> V2.Account -> Script Prepared
-tokenExit usd shares custodian underlying shareInstrument vd account = do
+tokenExit : Registry -> Registry -> Party -> V2.InstrumentId -> V2.InstrumentId -> [Disclosure] -> V2.Account -> Script Prepared
+tokenExit usd shares custodian underlying shareInstrument vds account = do
   pool <- tokensOf custodian underlying
   held <- case account.owner of
-    Some owner -> tokensOf owner shareInstrument
+    Some owner -> allTokensOf owner shareInstrument
     None -> pure []
   poolDs <- disclosed custodian (map fst pool)
   heldDs <- case account.owner of
@@ -146,11 +185,11 @@ tokenExit usd shares custodian underlying shareInstrument vd account = do
         values = TextMap.union
           (TextMap.fromList [(underlyingHoldingsKey, ids (map fst pool)), (shareHoldingsKey, ids (map fst held))])
           args.context.values
-    disclosures = [vd, usd.disclosure, shares.disclosure] <> poolDs <> heldDs
+    disclosures = vds <> [usd.disclosure, shares.disclosure] <> poolDs <> heldDs
 
 -- | A deposit's context on a test-token vault: the account's underlying.
-tokenEntry : Registry -> Registry -> V2.InstrumentId -> Disclosure -> V2.Account -> Script Prepared
-tokenEntry usd shares underlying vd account = do
+tokenEntry : Registry -> Registry -> V2.InstrumentId -> [Disclosure] -> V2.Account -> Script Prepared
+tokenEntry usd shares underlying vds account = do
   funds <- case account.owner of
     Some owner -> tokensOf owner underlying
     None -> pure []
@@ -162,24 +201,35 @@ tokenEntry usd shares underlying vd account = do
     extraArgs = args with
       context = ChoiceContext with
         values = TextMap.insert underlyingHoldingsKey (AV_List [AV_ContractId (toAnyContractId c) | (c, _) <- funds]) args.context.values
-    disclosures = [vd, usd.disclosure, shares.disclosure] <> fundsDs
+    disclosures = vds <> [usd.disclosure, shares.disclosure] <> fundsDs
 
 referenceQueuedDeposit : Harness
 referenceQueuedDeposit = Harness with
   name = "the reference queued-deposit vault"
-  deploy = \config -> if config /= plainConfig then pure None else Some . queuedDepositDeployment <$> QD.setup
+  deploy = \config -> if not (queuedConfig config) then pure None
+    else Some . queuedDepositDeployment <$> QD.setupTerms config.depositFeeBps config.redeemFeeBps config.minRequest (termsOf config)
+
+-- | A config the queued vaults offer: one fee on every path, no cap and no accrual.
+queuedConfig : VaultConfig -> Bool
+queuedConfig c = all (== c.depositFeeBps) [c.mintFeeBps, c.withdrawFeeBps, c.redeemFeeBps] && isNone c.depositCap && isNone c.accrual
+
+termsOf : VaultConfig -> R.RequestTerms
+termsOf c = R.RequestTerms with feeByRule = c.feeByRule; requesterDeadline = not c.vaultSetsDeadline
 
 queuedDepositDeployment : QD.Env -> Deployment
 queuedDepositDeployment env = Deployment with
   reader = env.registrar
   vault = (\e -> toInterfaceContractId @Vault e.vaultCid) <$> QD.current env
+  price = (\e -> toInterfaceContractId @VaultPrice e.priceCid) <$> QD.current env
   fund = \party amount -> void (QD.usdOf env party amount)
   entry = \_ -> do
     vd <- QD.vaultDisclosure env
-    pure Prepared with extraArgs = noContext; disclosures = [vd, env.usd.disclosure, env.shares.disclosure]
+    pd <- QD.priceDisclosure env
+    pure Prepared with extraArgs = noContext; disclosures = [vd, pd, env.usd.disclosure, env.shares.disclosure]
   exit = \account -> do
     vd <- QD.vaultDisclosure env
-    tokenExit env.usd env.shares env.custodian (QD.usdId env) (QD.sharesId env) vd account
+    pd <- QD.priceDisclosure env
+    tokenExit env.usd env.shares env.custodian (QD.usdId env) (QD.sharesId env) [vd, pd] account
   nextPeriod = do
     _ <- QD.nextPeriod env
     pure []
@@ -192,10 +242,10 @@ queuedDepositDeployment env = Deployment with
       (cid, _) <- QD.published env requester label
       now <- QD.current env
       vd <- QD.vaultDisclosure now
-      tree <- submitTree (actAs env.venue <> discloseMany [vd, env.usd.disclosure, env.shares.disclosure]) do
+      tree <- trySubmitTree (actAs env.venue <> discloseMany [vd, env.usd.disclosure, env.shares.disclosure]) do
         exerciseCmd now.vaultCid Q.ReferenceQueuedDepositVault_Bind with
           requestCid = cid; underlyingAllocation = allocations !! 0; shareAllocation = allocations !! 1
-      pure [tree]
+      pure (pure <$> tree)
     fill = do
       live <- query @Q.QueuedDepositRequest env.registrar
       let requests = [ QD.Req with requestCid = cid; underlyingAllocation = r.underlyingAllocation; shareAllocation = r.shareAllocation
@@ -214,24 +264,30 @@ queuedDepositDeployment env = Deployment with
         extraArgs = QD.requestArgs [cid | (cid, r) <- live, r.vaultId == env.vaultId, r.sender == account]
         disclosures = []
     shortfall = None
+    reclaim = None
   issue = None
+  lockShares = Some (lockTokens env.registrar (QD.sharesId env))
 
 referenceQueuedRedeem : Harness
 referenceQueuedRedeem = Harness with
   name = "the reference queued-redemption vault"
-  deploy = \config -> if config /= plainConfig then pure None else Some . queuedRedeemDeployment <$> QR.setup
+  deploy = \config -> if not (queuedConfig config) then pure None
+    else Some . queuedRedeemDeployment <$> QR.setupTerms config.depositFeeBps config.redeemFeeBps config.minRequest (termsOf config)
 
 queuedRedeemDeployment : QR.Env -> Deployment
 queuedRedeemDeployment env = Deployment with
   reader = env.registrar
   vault = (\e -> toInterfaceContractId @Vault e.vaultCid) <$> QR.current env
+  price = (\e -> toInterfaceContractId @VaultPrice e.priceCid) <$> QR.current env
   fund = \party amount -> void (QR.holdingOf party env.usd.admin (QR.usdId env) amount)
   entry = \account -> do
     vd <- QR.vaultDisclosure env
-    tokenEntry env.usd env.shares (QR.usdId env) vd account
+    pd <- QR.priceDisclosure env
+    tokenEntry env.usd env.shares (QR.usdId env) [vd, pd] account
   exit = \account -> do
     vd <- QR.vaultDisclosure env
-    tokenExit env.usd env.shares env.custodian (QR.usdId env) (QR.sharesId env) vd account
+    pd <- QR.priceDisclosure env
+    tokenExit env.usd env.shares env.custodian (QR.usdId env) (QR.sharesId env) [vd, pd] account
   nextPeriod = do
     _ <- QR.nextPeriod env
     pure []
@@ -244,10 +300,10 @@ queuedRedeemDeployment env = Deployment with
       (cid, _) <- QR.published env requester label
       now <- QR.current env
       vd <- QR.vaultDisclosure now
-      tree <- submitTree (actAs env.venue <> discloseMany [vd, env.usd.disclosure, env.shares.disclosure]) do
+      tree <- trySubmitTree (actAs env.venue <> discloseMany [vd, env.usd.disclosure, env.shares.disclosure]) do
         exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_Bind with
           requestCid = cid; shareAllocation = allocations !! 0; underlyingAllocation = allocations !! 1
-      pure [tree]
+      pure (pure <$> tree)
     fill = do
       live <- query @R.QueuedRedeemRequest env.registrar
       let requests = [ QR.Req with requestCid = cid; shareAllocation = r.shareAllocation; underlyingAllocation = r.underlyingAllocation
@@ -266,17 +322,31 @@ queuedRedeemDeployment env = Deployment with
         extraArgs = QR.requestArgs [cid | (cid, r) <- live, r.vaultId == env.vaultId, r.sender == account]
         disclosures = []
     shortfall = None
+    reclaim = Some $ \account label -> do
+      live <- query @R.QueuedRedeemRequest env.registrar
+      held <- map fst <$> AR.heldShares env
+      heldDs <- disclosed env.registrar held
+      vd <- QR.vaultDisclosure env
+      let ids cids = AV_List [AV_ContractId (toAnyContractId c) | c <- cids]
+          args = tokenArgs env.shares
+          named = TextMap.fromList
+            [ (R.redeemRequestsKey, ids [cid | (cid, r) <- live, r.vaultId == env.vaultId, r.sender == account, r.label == label])
+            , (shareHoldingsKey, ids held) ]
+      pure Prepared with
+        extraArgs = args with context = args.context with values = TextMap.union named args.context.values
+        disclosures = [vd, env.shares.disclosure] <> heldDs
   -- The test token needs the custodian's consent to receive, so the operator issues shares and books the flow.
   issue = Some $ \party assets -> do
     now <- QR.current env
-    Some vault <- queryContractId env.registrar now.vaultCid
-    let shares = assetsToShares vault.totalShares vault.totalAssets assets
+    Some price <- queryContractId env.registrar now.priceCid
+    let shares = assetsToShares price.totalShares price.totalAssets assets
     _ <- submit env.registrar do
       createCmd PeriodFlow with
-        vaultId = env.vaultId; vaultRegistrar = env.registrar; periodStart = vault.rateValidFrom
+        vaultId = env.vaultId; vaultRegistrar = env.registrar; periodStart = price.validFrom
         assetsDelta = assets; sharesDelta = shares
     _ <- QR.holdingOf env.custodian env.usd.admin (QR.usdId env) assets
     void (QR.holdingOf party env.registrar (QR.sharesId env) shares)
+  lockShares = Some (lockTokens env.registrar (QR.sharesId env))
 
 -- | The reference queued-redemption vault priced by its oracle, declaring the fill order given and sharing a
 -- shortfall by it through the allotments it opens each period with.
@@ -291,16 +361,31 @@ referenceOracleRedeem order = Harness with
           either (\e -> abort ("the roll failed: " <> show e)) pure =<< AR.rollAt now oracle 1.0 allotments
         runShort budget = do
           live <- query @R.QueuedRedeemRequest env.registrar
-          let mine = [(cid, r) | (cid, r) <- live, r.vaultId == env.vaultId]
-              totals = [(e, sum [r.shares | (_, r) <- mine, r.epoch == e]) | e <- sort (dedup [r.epoch | (_, r) <- mine])]
+          openings <- periodOpenings env
+          let mine = [(cid, r, periodOf openings r.requestedBefore) | (cid, r) <- live, r.vaultId == env.vaultId]
+              totals = [(e, sum [r.shares | (_, r, e') <- mine, e' == e]) | e <- sort (dedup [e | (_, _, e) <- mine])]
               allotments = shareShortfall order budget totals
           rolled <- roll allotments
           let requests = [ QR.Req with requestCid = cid; shareAllocation = r.shareAllocation; underlyingAllocation = r.underlyingAllocation
-                         | (cid, r) <- mine, r.epoch `elem` map fst allotments ]
+                         | (cid, r, e) <- mine, e `elem` map fst allotments ]
           either (\e -> abort ("the fill failed: " <> show e)) (pure . pure) =<< AR.fillTree rolled requests
     pure $ Some base with
       nextPeriod = [] <$ roll []
       queue = (\q -> q with shortfall = Some runShort) <$> base.queue
+
+-- | When each of the vault's periods opened, from its live price and the prices it kept.
+periodOpenings : QR.Env -> Script [(Int, Time)]
+periodOpenings env = do
+  now <- QR.current env
+  Some live <- queryContractId env.registrar now.priceCid
+  kept <- query @R.PeriodPrice env.registrar
+  let fromKept = concat [[(p.epoch, p.validFrom), (p.epoch - 1, p.previousValidFrom)] | (_, p) <- kept, p.vaultId == env.vaultId]
+      fromLive = (live.epoch, live.validFrom) :: [(live.epoch - 1, t) | Some t <- [live.previousValidFrom]]
+  pure (dedup (fromLive <> fromKept))
+
+-- | The period a request was made in: the last opened before its `requestedBefore`.
+periodOf : [(Int, Time)] -> Time -> Int
+periodOf openings t = maximum (0 :: [e | (e, opened) <- openings, opened < t])
 
 -- | Each period's share of a shortfall: the oldest periods whole first, or every period the same share.
 shareShortfall : Text -> Decimal -> [(Int, Decimal)] -> [(Int, Decimal)]
@@ -321,13 +406,17 @@ noContext = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
 instantVaultConforms : Script ()
 instantVaultConforms = Suite.conformance referenceInstant
 
--- In two scripts: in one, the script service cancels the run for its size.
-queuedDepositVaultConforms, queuedDepositQueueConforms : Script ()
+-- In three scripts: in fewer, the script service cancels the run for its size.
+queuedDepositPricingConforms, queuedDepositVaultConforms, queuedDepositQueueConforms : Script ()
+queuedDepositPricingConforms = Suite.conformanceOf pricingProperties referenceQueuedDeposit
 queuedDepositVaultConforms = Suite.conformanceOf vaultProperties referenceQueuedDeposit
 queuedDepositQueueConforms = Suite.conformanceOf queueProperties referenceQueuedDeposit
 
-vaultProperties, queueProperties : [(Text, Harness -> Script ())]
-(vaultProperties, queueProperties) = break ((== "queuedDirectionsHaveNoInstantPath") . fst) Suite.properties
+pricingProperties, vaultProperties, queueProperties : [(Text, Harness -> Script ())]
+(pricingProperties, vaultProperties, queueProperties) = (pricing, vault, queue)
+  where
+    (pricing, rest) = break ((== "lockedSharesAreNotRedeemed") . fst) Suite.properties
+    (vault, queue) = break ((== "queuedDirectionsHaveNoInstantPath") . fst) rest
 
 queuedRedeemVaultConforms : Script ()
 queuedRedeemVaultConforms = Suite.conformance referenceQueuedRedeem
@@ -335,3 +424,6 @@ queuedRedeemVaultConforms = Suite.conformance referenceQueuedRedeem
 oracleRedeemSharesAShortfallOldestFirst, oracleRedeemSharesAShortfallProRata : Script ()
 oracleRedeemSharesAShortfallOldestFirst = shortfallsFollowTheFillOrder (referenceOracleRedeem "oldest-first")
 oracleRedeemSharesAShortfallProRata = shortfallsFollowTheFillOrder (referenceOracleRedeem "pro-rata")
+
+oracleRedeemReturnsTheRest : Script ()
+oracleRedeemReturnsTheRest = partlyFilledRestsAreReclaimed (referenceOracleRedeem "pro-rata")
