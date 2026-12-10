@@ -5,24 +5,23 @@ A vault implementation for Canton, built on the Splice token standard
 
 A vault accepts deposits of a single underlying instrument and issues share
 holdings against them, which can later be redeemed for the underlying. Shares
-are ordinary token standard holdings, so anything that handles holdings handles
+are ordinary token standard holdings, so anything that supports the token standard will support
 vault shares.
 
 Design: [Design: Canton Vault standard](https://docs.google.com/document/d/1xQG-5p7m9Rh59QYs8UwL_LyaEWbQDCQBuSajRHXBRFw/edit).
 
-Early. Deposit and redemption work end to end; the interfaces will change.
+Deposit and redemption work end to end, although the interfaces will change.
 
 ## How it works
 
-`Vault_Deposit` moves the underlying to the vault's custodian through that
-instrument's transfer factory and mints share holdings to the receiver, in one
+`Vault_Deposit` moves the underlying to the vault's custodian through the transfer factory and mints share holdings to the receiver in one
 transaction. A leg that comes back pending rather than completed mints nothing.
-Redemption is the reverse. The caller names the holdings funding each leg, in
-`extraArgs.context`, since a registry cannot search the ledger for them.
+The reverse applies to redemptions - the caller names the holdings that fund each leg in
+`extraArgs.context`, since a registry cannot search the ledger to find them.
 
 Pricing is fixed for a period, published on a price contract of its own beside
-the vault, with optional linear or continuous accrual. Each vault takes its price from one source, set
-when it is created: its pool, measured from the custodian's holdings at each
+the vault, with optional linear or continuous accrual. Each vault takes its price from one of two sources, set
+at creation: its pool, measured from the custodian's holdings at each
 roll, or an oracle, whose attestation of the price per share each roll uses up.
 An attestation must be the vault's oracle's, for this vault, not from the future
 and newer than the last; how fresh it must be is the operator's choice.
@@ -71,7 +70,7 @@ it in batches, settling both registries' legs in one transaction, at the price
 struck when that period opened: everyone whose `requestedBefore` falls in a
 period gets one price, which nobody knew when they requested. A request filled later than that gets the current price if
 it is worse for the requester, so a late fill never beats the market. A
-requester may set a minimum, below which the request is not filled.
+requester may set a minimum below which the request is not filled.
 
 A vault priced by its oracle may hold assets outside its pool, so it may not be
 able to pay every redemption at once. Its roll allots each earlier period a share
@@ -99,7 +98,7 @@ The registrar folds period flows together as they accumulate
 (`PeriodFlow_Merge`) and drops expired requests and old struck prices, so neither
 the roll nor the ledger grows with activity.
 
-## Trust and limits
+## Trust and limitations
 
 - The registrar is trusted. It strikes the price at each roll from the pool it
   measures, or the attestation it is given, allots what an oracle-priced vault
@@ -109,7 +108,7 @@ the roll nor the ledger grows with activity.
 - A roll may move the price only within the vault's limits: a rise of so many
   basis points a year, pro rata for the period, and a one-off fall. A move
   beyond them, or a change to them, needs the custodian as well as the
-  registrar, so a mistaken measurement or attestation cannot reprice the vault
+  registrar, so a wrong measurement or attestation cannot reprice the vault
   on one party's word. The oracle cannot be the registrar.
 - Each vault has its own custodian. Every unlocked holding of the underlying the
   custodian owns counts as the vault's pool, so two vaults sharing one would
@@ -119,11 +118,9 @@ the roll nor the ledger grows with activity.
   outside vault actions, such as yield or a loss, shows only at the next roll:
   roll promptly after one, and use accrual for steady yield. On Canton Coin a
   period is at most 90 days, the longest a transfer may live.
-- A redemption names the pool holdings it pays from, and two redemptions naming
-  the same holding collide: one fails. Clients pick holdings at random and retry.
-  Keeping the pool in several holdings lets redemptions run side by side; merging
-  them now and then keeps a roll's read small (a Canton Coin transfer takes at
-  most 100 inputs).
+- Each redemption specifies the pool holdings it will draw from. If two redemptions target the same holding, they conflict, and one will fail.
+  To avoid this, clients randomly select holdings and retry failed transactions. Keeping the pool distributed across multiple holdings allows redemptions to execute in
+  parallel. Periodically consolidating those holdings keeps the number of inputs required for a roll manageable, since a Canton Coin transfer supports a maximum of 100 inputs.
 
 ## Packages
 
