@@ -18,7 +18,9 @@ data Setup = Setup with
   stranger : Party
   vaultCid : ContractId MinimalVault
   vault : MinimalVault
-  disclosed : Disclosure
+  priceCid : ContractId MinimalPrice
+  price : MinimalPrice
+  disclosed : [Disclosure]
   bookCids : [ContractId MinimalBook]
   bookDisclosures : [Disclosure]
 
@@ -37,26 +39,30 @@ setup = do
         custodian = Account with owner = Some custodian; provider = None; id = "pool"
         underlying = InstrumentId with admin = usd; id = "USD"
         shares = InstrumentId with admin = registrar; id = "minimal-1"
-        transferFactory = toInterfaceContractId rules; totalShares = 10.0; totalAssets = 12.0
-        validFrom = now; validUntil = addRelTime now (hours 1); growthPerSecond = 0.000001; valuer = Some valuer; books = 2
+        transferFactory = toInterfaceContractId rules; growthPerSecond = 0.000001; valuer = Some valuer; books = 2
+      price = MinimalPrice with
+        registrar; vaultId = "minimal-1"; totalShares = 10.0; totalAssets = 12.0; validFrom = now; validUntil = addRelTime now (hours 1)
   vaultCid <- submit (actAs [registrar, custodian]) (createCmd vault)
-  bookCids <- submit registrar (forA (emptyBooks vault) createCmd)
+  priceCid <- submit registrar (createCmd price)
+  bookCids <- submit registrar (forA (emptyBooks vault price) createCmd)
   bookDisclosures <- forA bookCids (fmap fromSome . queryDisclosure registrar)
-  disclosed <- fromSome <$> queryDisclosure registrar vaultCid
+  vaultD <- fromSome <$> queryDisclosure registrar vaultCid
+  priceD <- fromSome <$> queryDisclosure registrar priceCid
+  let disclosed = [vaultD, priceD]
   pure Setup with ..
 
-advanceBy : Setup -> Party -> Script (Either SubmitError (ContractId MinimalVault))
+advanceBy : Setup -> Party -> Script (Either SubmitError (ContractId MinimalPrice))
 advanceBy s party = advanceWith s party s.bookCids s.bookDisclosures
 
-advanceWith : Setup -> Party -> [ContractId MinimalBook] -> [Disclosure] -> Script (Either SubmitError (ContractId MinimalVault))
-advanceWith s party bookCids ds = trySubmit (actAs party <> discloseMany (s.disclosed :: ds)) do
-  exerciseCmd s.vaultCid MinimalVault_Advance with caller = party; bookCids
+advanceWith : Setup -> Party -> [ContractId MinimalBook] -> [Disclosure] -> Script (Either SubmitError (ContractId MinimalPrice))
+advanceWith s party bookCids ds = trySubmit (actAs party <> discloseMany (s.disclosed <> ds)) do
+  exerciseCmd s.vaultCid MinimalVault_Advance with caller = party; priceCid = s.priceCid; bookCids
 
 -- | The period after the vault's: an hour from where it ended, with an hour's growth of 0.0001% a second.
-nextOf : MinimalVault -> MinimalVault
-nextOf v = v with validFrom = v.validUntil; validUntil = addRelTime v.validUntil (hours 1); totalAssets = 12.0432
+nextOf : MinimalPrice -> MinimalPrice
+nextOf p = p with validFrom = p.validUntil; validUntil = addRelTime p.validUntil (hours 1); totalAssets = 12.0432
 
-openedBy : Setup -> Party -> Script MinimalVault
+openedBy : Setup -> Party -> Script MinimalPrice
 openedBy s party = do
   cid <- either (abort . show) pure =<< advanceBy s party
   fromSome <$> queryContractId s.registrar cid
@@ -64,27 +70,27 @@ openedBy s party = do
 aStrangerAdvancesTheVault : Script ()
 aStrangerAdvancesTheVault = do
   s <- setup
-  setTime s.vault.validUntil
+  setTime s.price.validUntil
   next <- openedBy s s.stranger
-  assertMsg ("opened " <> show next) (next == nextOf s.vault)
+  assertMsg ("opened " <> show next) (next == nextOf s.price)
 
 aLateAdvanceOpensTheSamePeriod : Script ()
 aLateAdvanceOpensTheSamePeriod = do
   s <- setup
-  setTime (addRelTime s.vault.validUntil (minutes 90))
+  setTime (addRelTime s.price.validUntil (minutes 90))
   next <- openedBy s s.stranger
-  assertMsg ("opened " <> show next) (next == nextOf s.vault)
+  assertMsg ("opened " <> show next) (next == nextOf s.price)
 
 anAdvanceBeforeTheEndIsRefused : Script ()
 anAdvanceBeforeTheEndIsRefused = do
   s <- setup
-  setTime (addRelTime s.vault.validUntil (microseconds (-1)))
+  setTime (addRelTime s.price.validUntil (microseconds (-1)))
   refusedFor "an advance before the period ends" "the period has not ended" =<< advanceBy s s.stranger
 
 aSecondAdvanceIsRefused : Script ()
 aSecondAdvanceIsRefused = do
   s <- setup
-  setTime s.vault.validUntil
+  setTime s.price.validUntil
   _ <- openedBy s s.stranger
   refusedFor "a second advance of the same vault" "NotActive" =<< advanceBy s s.registrar
 
@@ -94,27 +100,27 @@ anAdvanceFoldsEveryBook = do
   s <- setup
   [first, second] <- pure s.bookCids
   let firstD = head s.bookDisclosures
-  filled <- submit s.registrar (archiveCmd second *> createCmd (last (emptyBooks s.vault)) with shares = 1.0; assets = 1.0)
+  filled <- submit s.registrar (archiveCmd second *> createCmd (last (emptyBooks s.vault s.price)) with shares = 1.0; assets = 1.0)
   filledD <- fromSome <$> queryDisclosure s.registrar filled
-  setTime s.vault.validUntil
+  setTime s.price.validUntil
   cid <- either (abort . show) pure =<< advanceWith s s.stranger [first, filled] [firstD, filledD]
   Some next <- queryContractId s.registrar cid
-  assertMsg ("opened " <> show next) (next == (nextOf s.vault) with totalShares = 11.0; totalAssets = 13.0468)
+  assertMsg ("opened " <> show next) (next == (nextOf s.price) with totalShares = 11.0; totalAssets = 13.0468)
   books <- query @MinimalBook s.registrar
-  assertMsg ("books " <> show books) (sortOn (.index) (map snd books) == emptyBooks next)
+  assertMsg ("books " <> show books) (sortOn (.index) (map snd books) == emptyBooks s.vault next)
 
 anAdvanceLeavingOutABookIsRefused : Script ()
 anAdvanceLeavingOutABookIsRefused = do
   s <- setup
-  setTime s.vault.validUntil
+  setTime s.price.validUntil
   refusedFor "an advance without every book" "every book is folded, once" =<< advanceWith s s.stranger (take 1 s.bookCids) (take 1 s.bookDisclosures)
 
 anAdvanceWithAnotherPeriodsBookIsRefused : Script ()
 anAdvanceWithAnotherPeriodsBookIsRefused = do
   s <- setup
-  stale <- submit s.registrar (createCmd (last (emptyBooks s.vault)) with periodStart = addRelTime s.vault.validFrom (hours (-1)))
+  stale <- submit s.registrar (createCmd (last (emptyBooks s.vault s.price)) with periodStart = addRelTime s.price.validFrom (hours (-1)))
   staleD <- fromSome <$> queryDisclosure s.registrar stale
-  setTime s.vault.validUntil
+  setTime s.price.validUntil
   refusedFor "an advance with another period's book" "a book of the vault's current period" =<<
     advanceWith s s.stranger (take 1 s.bookCids <> [stale]) (take 1 s.bookDisclosures <> [staleD])
 
@@ -127,37 +133,37 @@ valuationAt s by at assets = do
   cid <- submit by (createCmd MinimalValuation with valuer = by; registrar = s.registrar; vaultId = s.vault.vaultId; at; assets)
   (cid,) . fromSome <$> queryDisclosure by cid
 
-advanceAt : Setup -> Party -> (ContractId MinimalValuation, Disclosure) -> Script (Either SubmitError (ContractId MinimalVault))
-advanceAt s party (valuationCid, d) = trySubmit (actAs party <> discloseMany (s.disclosed :: d :: s.bookDisclosures)) do
-  exerciseCmd s.vaultCid MinimalVault_AdvanceAtValuation with caller = party; valuationCid; bookCids = s.bookCids
+advanceAt : Setup -> Party -> (ContractId MinimalValuation, Disclosure) -> Script (Either SubmitError (ContractId MinimalPrice))
+advanceAt s party (valuationCid, d) = trySubmit (actAs party <> discloseMany (s.disclosed <> (d :: s.bookDisclosures))) do
+  exerciseCmd s.vaultCid MinimalVault_AdvanceAtValuation with caller = party; priceCid = s.priceCid; valuationCid; bookCids = s.bookCids
 
 -- | Anyone opens the next period at the valuer's value of the period's end.
 aStrangerAdvancesAtTheValuation : Script ()
 aStrangerAdvancesAtTheValuation = do
   s <- setup
-  valuation <- valuationAt s s.valuer s.vault.validUntil 15.0
-  setTime s.vault.validUntil
+  valuation <- valuationAt s s.valuer s.price.validUntil 15.0
+  setTime s.price.validUntil
   cid <- either (abort . show) pure =<< advanceAt s s.stranger valuation
   Some next <- queryContractId s.registrar cid
-  assertMsg ("opened " <> show next) (next == (nextOf s.vault) with totalAssets = 15.0)
+  assertMsg ("opened " <> show next) (next == (nextOf s.price) with totalAssets = 15.0)
 
 aValuationByAnotherPartyIsRefused : Script ()
 aValuationByAnotherPartyIsRefused = do
   s <- setup
-  valuation <- valuationAt s s.stranger s.vault.validUntil 15.0
-  setTime s.vault.validUntil
+  valuation <- valuationAt s s.stranger s.price.validUntil 15.0
+  setTime s.price.validUntil
   refusedFor "a valuation by another party" "a valuation by the vault's valuer" =<< advanceAt s s.stranger valuation
 
 aValuationOfAnotherTimeIsRefused : Script ()
 aValuationOfAnotherTimeIsRefused = do
   s <- setup
-  valuation <- valuationAt s s.valuer (addRelTime s.vault.validUntil (minutes 1)) 15.0
-  setTime (addRelTime s.vault.validUntil (minutes 1))
+  valuation <- valuationAt s s.valuer (addRelTime s.price.validUntil (minutes 1)) 15.0
+  setTime (addRelTime s.price.validUntil (minutes 1))
   refusedFor "a valuation of another time" "a valuation of the vault at its period's end" =<< advanceAt s s.stranger valuation
 
 anAdvanceAtAValuationBeforeTheEndIsRefused : Script ()
 anAdvanceAtAValuationBeforeTheEndIsRefused = do
   s <- setup
-  valuation <- valuationAt s s.valuer s.vault.validUntil 15.0
-  setTime (addRelTime s.vault.validUntil (microseconds (-1)))
+  valuation <- valuationAt s s.valuer s.price.validUntil 15.0
+  setTime (addRelTime s.price.validUntil (microseconds (-1)))
   refusedFor "an advance before the period ends" "the period has not ended" =<< advanceAt s s.stranger valuation

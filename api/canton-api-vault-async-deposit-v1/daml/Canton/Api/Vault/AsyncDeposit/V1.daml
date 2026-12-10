@@ -25,10 +25,11 @@ import Canton.Api.Vault.V1
 -- underlying's registry.
 --
 -- A vault may fill a request in parts. It MUST NOT fill a part for fewer shares
--- than that part's share of the requester's minimum, and the unfilled rest
--- MUST stay recoverable by the requester alone by the request's deadline. How
--- and when the executors fill requests is the vault's own; its `AsyncView`
--- says when they are priced.
+-- than that part's share of the requester's minimum, and once the request's
+-- deadline has passed the requester MUST be able to take back the unfilled
+-- rest on their own, through `Vault_ReclaimDeposit`. How and when the
+-- executors fill requests is the vault's own; its `AsyncView` says when they
+-- are priced.
 --
 -- A vault implementing this interface MUST report its events through a
 -- `VaultEventLog`.
@@ -46,6 +47,7 @@ interface VaultAsyncDeposit requires Vault where
   vault_requestDepositImpl : ContractId VaultAsyncDeposit -> Vault_RequestDeposit -> Update Vault_RequestDepositResult
   vault_requestDepositExtraObservers : Vault_RequestDeposit -> [Party]
   vault_publicPendingDepositRequestImpl : ContractId VaultAsyncDeposit -> Vault_PublicPendingDepositRequest -> Update Decimal
+  vault_reclaimDepositImpl : ContractId VaultAsyncDeposit -> Vault_ReclaimDeposit -> Update Vault_ReclaimDepositResult
 
   nonconsuming choice Vault_RequestDeposit : Vault_RequestDepositResult
     -- ^ Queue a deposit of `assets` from `sender`, for shares issued to
@@ -69,8 +71,10 @@ interface VaultAsyncDeposit requires Vault where
         -- standard's `Transfer`. Implementations MUST fail if it is after the
         -- ledger time.
       requestedBefore : Time
-        -- ^ The time the request must be made and funded by, which its pricing
-        -- counts from. Implementations MUST fail at or after it.
+        -- ^ The time the request must be made and funded by; under
+        -- `period-close` pricing, the request is priced at the first price
+        -- whose `validFrom` is at or after it. Implementations MUST fail at or
+        -- after it.
       deadline : Optional Time
         -- ^ The requester's deadline, or `None` for `requestedBefore` plus the
         -- vault's `settlementDeadlineWindow`. Implementations MUST fail one
@@ -106,6 +110,43 @@ interface VaultAsyncDeposit requires Vault where
         -- ^ The requests to count, as `pendingDepositRequest` takes them.
     controller actors
     do vault_publicPendingDepositRequestImpl this self arg
+
+  nonconsuming choice Vault_ReclaimDeposit : Vault_ReclaimDepositResult
+    -- ^ Return the underlying not yet filled of a request filled in part to the
+    -- account it was escrowed from, once the request's deadline has passed,
+    -- and end the request.
+    --
+    -- Implementations MUST fail before the deadline, and MUST return the
+    -- underlying to the request's `sender` account. A request never filled in
+    -- part has nothing to reclaim: its escrow is withdrawn with the token
+    -- standard's `Allocation_Withdraw`. A vault that never fills in parts MAY
+    -- always fail.
+    with
+      label : Text
+        -- ^ The requester's label for the request.
+      sender : Account
+        -- ^ The account the request's underlying was escrowed from.
+      actors : [Party]
+        -- ^ The parties executing the reclaim.
+        --
+        -- Implementations MUST check that these parties include those of
+        -- `sender`.
+      extraArgs : ExtraArgs
+        -- ^ The request, and the context the vault needs, as its API serves
+        -- them for the choice.
+    controller actors
+    do vault_reclaimDepositImpl this self arg
+
+-- | The result of `Vault_ReclaimDeposit`.
+data Vault_ReclaimDepositResult = Vault_ReclaimDepositResult with
+    assets : Decimal
+      -- ^ The units of the underlying returned.
+    holdingCids : [ContractId Holding]
+      -- ^ The holdings created for the sender, if the registry represents them
+      -- on-ledger.
+    meta : Metadata
+      -- ^ Additional metadata specific to the reclaim, used for extensibility.
+  deriving (Show, Eq, Serializable)
 
 -- | The result of `Vault_RequestDeposit`.
 data Vault_RequestDepositResult = Vault_RequestDepositResult with

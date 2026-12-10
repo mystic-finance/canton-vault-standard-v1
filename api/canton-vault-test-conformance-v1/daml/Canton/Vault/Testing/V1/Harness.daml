@@ -118,3 +118,7 @@ data Queue = Queue with
       -- in the units requests are made in, and fills what it can, shared as
       -- the vault's fill order says; `None` if the implementation can't make
       -- its vault run short.
+    reclaim : Optional (Account -> Text -> Script Prepared)
+      -- ^ The context for the requester's reclaim of the rest of its request
+      -- under the label, as the vault's endpoint would serve it; `None` if the
+      -- vault never fills a request in part.

@@ -114,6 +114,50 @@ template ReferenceQueuedRedeemVault
         pure (sum amounts)
 
       vault_requestRedeemExtraObservers _arg = []
+
+      vault_reclaimRedeemImpl _self arg = do
+        requireActing "owner" arg.owner arg.actors
+        requestCid <- getContractIds redeemRequestsKey arg.extraArgs.context >>= \case
+          [cid] -> pure cid
+          _ -> fail "a reclaim names its one request"
+        r <- fetch requestCid
+        require' ("request.vaultRegistrar", r.vaultRegistrar) isEqualR ("vaultRegistrar", vaultRegistrar)
+        require' ("request.vaultId", r.vaultId) isEqualR ("vaultId", vaultId)
+        require' ("request.label", r.label) isEqualR ("label", arg.label)
+        require' ("request.sender", r.sender) isEqualR ("owner", arg.owner)
+        require "only a request filled in part is reclaimed" (isSome r.filledIn)
+        expired <- isLedgerTimeGE r.expiresAt
+        require "the rest is reclaimed only after the request's deadline" expired
+        heldHoldingCids <- getContractIds shareHoldingsKey arg.extraArgs.context
+        archive requestCid
+        archive r.anchor
+        -- The rest goes back to the account the escrow came from.
+        let held = redemptionAccount vaultRegistrar
+            settlement = V2.SettlementInfo with
+              executors = [vaultRegistrar]; id = vaultId <> "/returns"; cid = None; meta = emptyMetadata
+            leg = V2.TransferLeg with
+              transferLegId = requestLegId r.owner r.label "return"
+              sender = held
+              receiver = r.sender
+              amount = r.shares
+              instrumentId = shareInstrument.id
+              meta = emptyMetadata
+        inputs <- coveringHoldings r.shares heldHoldingCids
+        from <- allocateSides shareFactories arg.extraArgs settlement r.expiresAt vaultRegistrar
+          held [vaultRegistrar] inputs [senderSide leg]
+        to <- allocateSides shareFactories arg.extraArgs settlement r.expiresAt vaultRegistrar
+          r.sender (regularAccountParties r.sender) [] [receiverSide leg]
+        settled <- exercise shareFactories.settlementFactory V2.SettlementFactory_SettleBatch with
+          settlement
+          transferLegs = [leg]
+          allocations = [finalized from [], finalized to []]
+          actors = [vaultRegistrar]
+          extraArgs = arg.extraArgs
+        report vaultRegistrar vaultId [reportOf r arg.actors (closed r CR_Cancelled)]
+        let returned = case drop 1 settled.allocationSettleResults of
+              result :: _ -> fromOptional [] (TextMap.lookup shareInstrument.id result.authorizerHoldingCids)
+              [] -> []
+        pure Vault_ReclaimRedeemResult with shares = r.shares; holdingCids = returned; meta = emptyMetadata
       vault_publicPendingRedeemRequestImpl _self arg = do
         require "a party reads only its own requests" (any (\p -> arg.account.owner == Some p) arg.actors)
         pendingRedeemRequest (toInterface @VaultAsyncRedeem this) arg.requestId arg.account arg.extraArgs
@@ -527,46 +571,6 @@ template QueuedRedeemRequest
             (actor == vaultRegistrar && expired)
         archive anchor
         report vaultRegistrar vaultId [reportOf this [actor] (closed this (droppedBy owner executors actor))]
-
-    choice QueuedRedeemRequest_Reclaim : ()
-      -- ^ Return the shares not yet filled of a request filled in part to its owner, ending the request, once its
-      -- deadline has passed.
-      with
-        vaultCid : ContractId ReferenceQueuedRedeemVault
-        heldHoldingCids : [ContractId V2.Holding]
-          -- ^ The redemption account's holdings to return from; only those needed are used.
-        shareExtraArgs : ExtraArgs
-          -- ^ The share registry's context for allocating and settling.
-      controller owner
-      do
-        require "only a request filled in part is reclaimed" (isSome filledIn)
-        vault <- fetch vaultCid
-        require' ("vault.vaultId", vault.vaultId) isEqualR ("vaultId", vaultId)
-        require' ("vault.vaultRegistrar", vault.vaultRegistrar) isEqualR ("vaultRegistrar", vaultRegistrar)
-        expired <- isLedgerTimeGE expiresAt
-        require "the rest is reclaimed only after the request's deadline" expired
-        let held = redemptionAccount vaultRegistrar
-            settlement = V2.SettlementInfo with
-              executors = [vaultRegistrar]; id = vaultId <> "/returns"; cid = None; meta = emptyMetadata
-            leg = V2.TransferLeg with
-              transferLegId = requestLegId owner label "return"
-              sender = held
-              receiver = basicAccount owner
-              amount = shares
-              instrumentId = vault.shareInstrument.id
-              meta = emptyMetadata
-        inputs <- coveringHoldings shares heldHoldingCids
-        from <- allocateSides vault.shareFactories shareExtraArgs settlement expiresAt vaultRegistrar
-          held [vaultRegistrar] inputs [senderSide leg]
-        to <- allocateSides vault.shareFactories shareExtraArgs settlement expiresAt vaultRegistrar
-          (basicAccount owner) [owner] [] [receiverSide leg]
-        _ <- exercise vault.shareFactories.settlementFactory V2.SettlementFactory_SettleBatch with
-          settlement
-          transferLegs = [leg]
-          allocations = [finalized from [], finalized to []]
-          actors = [vaultRegistrar]
-          extraArgs = shareExtraArgs
-        report vaultRegistrar vaultId [reportOf this [owner] (closed this CR_Cancelled)]
 
 -- | The same vault as an instant one, for everything but redemptions.
 instantOf' : ReferenceQueuedRedeemVault -> ReferenceVault

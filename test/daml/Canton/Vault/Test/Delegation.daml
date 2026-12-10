@@ -21,15 +21,20 @@ import Canton.Vault.Test.QueuedDeposit qualified as Q
 import Canton.Vault.Test.QueuedRedeem qualified as R
 import Canton.Vault.Test.Reports (vaultReports)
 
+import Splice.Api.Token.HoldingV2 (Account)
 import Splice.Api.Token.MetadataV1
 import Splice.TokenStandard.Utils (basicAccount, toAnyContractId)
 
 -- | The owner's authorization for the delegate in the vault, until `ttl` from now.
 authorize : Party -> Party -> Party -> Text -> Optional Decimal -> Optional Decimal -> RelTime -> Script (ContractId VaultDelegateAuth)
-authorize owner delegate vaultRegistrar vaultId depositAllowance redeemAllowance ttl = do
+authorize = authorizeFor None
+
+-- | The same, paying only the receivers given, if any.
+authorizeFor : Optional [Account] -> Party -> Party -> Party -> Text -> Optional Decimal -> Optional Decimal -> RelTime -> Script (ContractId VaultDelegateAuth)
+authorizeFor allowedReceivers owner delegate vaultRegistrar vaultId depositAllowance redeemAllowance ttl = do
   now <- getTime
   submit owner $ createCmd VaultDelegateAuth with
-    owner; delegate; vaultRegistrar; vaultId; depositAllowance; redeemAllowance
+    owner; delegate; vaultRegistrar; vaultId; depositAllowance; redeemAllowance; allowedReceivers
     expiresAt = addRelTime now ttl
     meta = emptyMetadata
 
@@ -315,3 +320,65 @@ aDelegatePaysInOnlyFromTheOwnersAccounts = script do
       priceCid = toInterfaceContractId f.priceCid
       sender = basicAccount carol; assets = 10.0; receiver = basicAccount carol; minSharesOut = None
       actors = [bob]; extraArgs = under auth (depositArgs f [funds])
+
+-- | An authorization naming its receivers refuses every instant action paying anyone else, and pays those it names.
+anAuthorizationPaysOnlyTheReceiversItNames : Script ()
+anAuthorizationPaysOnlyTheReceiversItNames = script do
+  f <- setupVault
+  bob <- allocateParty "bob"
+  auth <- authorizeFor (Some [basicAccount f.alice]) f.alice bob f.registrar "reference-1" (Some 100.0) (Some 100.0) (days 1)
+  Right _ <- depositAs f bob auth 60.0
+  auth <- authOf f.alice
+  ds <- vaultDisclosure f
+  funds <- fund f f.alice 20.0
+  fundsD <- fromSome <$> queryDisclosure f.alice (fromInterfaceContractId @MockHolding funds)
+  failsWith "the receiver is not one the owner allows" =<< trySubmit (actAs bob <> discloseMany (fundsD :: ds)) do
+    exerciseCmd f.vaultCid Vault_Deposit with
+      priceCid = toInterfaceContractId f.priceCid
+      sender = basicAccount f.alice; assets = 20.0; receiver = basicAccount bob; minSharesOut = None
+      actors = [bob]; extraArgs = under auth (depositArgs f [funds])
+  failsWith "the receiver is not one the owner allows" =<< trySubmit (actAs bob <> discloseMany (fundsD :: ds)) do
+    exerciseCmd f.vaultCid Vault_Mint with
+      priceCid = toInterfaceContractId f.priceCid
+      sender = basicAccount f.alice; shares = 20.0; receiver = basicAccount bob; maxAssetsIn = None
+      actors = [bob]; extraArgs = under auth (depositArgs f [funds])
+  pool <- query @MockHolding f.custodian
+  poolDs <- poolDisclosures f
+  owned <- map fst <$> query @ShareHolding f.alice
+  ownedDs <- forA owned $ \cid -> fromSome <$> queryDisclosure f.alice cid
+  failsWith "the receiver is not one the owner allows" =<< trySubmit (actAs bob <> discloseMany (ds <> poolDs <> ownedDs)) do
+    exerciseCmd f.vaultCid Vault_Withdraw with
+      priceCid = toInterfaceContractId f.priceCid
+      owner = basicAccount f.alice; assets = 5.0; receiver = basicAccount bob; maxSharesIn = None
+      actors = [bob]; extraArgs = under auth (redeemArgs f (map (toInterfaceContractId . fst) pool) owned)
+  failsWith "the receiver is not one the owner allows" =<< redeemAs f bob auth 10.0 bob
+  Right redeemed <- redeemAs f bob auth 10.0 f.alice
+  redeemed.assets === 10.0
+
+-- | A queued deposit or redemption under an authorization naming its receivers pays only those.
+anAuthorizationQueuesOnlyForTheReceiversItNames : Script ()
+anAuthorizationQueuesOnlyForTheReceiversItNames = script do
+  env <- Q.setup
+  bob <- allocateParty "bob"
+  auth <- authorizeFor (Some [basicAccount env.alice]) env.alice bob env.registrar env.vaultId (Some 100.0) None (days 1)
+  vd <- Q.vaultDisclosure env
+  (requestedAt, requestedBefore) <- Q.walletTimes env
+  let depositTo receiver label = trySubmit (actAs bob <> discloseMany [vd]) do
+        exerciseCmd (toInterfaceContractId @VaultAsyncDeposit env.vaultCid) Vault_RequestDeposit with
+          label; assets = 10.0; sender = basicAccount env.alice; receiver = basicAccount receiver; minSharesOut = None
+          requestedAt; requestedBefore; deadline = None
+          actors = [bob]; extraArgs = under auth (ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata)
+  failsWith "the receiver is not one the owner allows" =<< depositTo bob "d1"
+  Right _ <- depositTo env.alice "d2"
+  renv <- R.setup
+  rauth <- authorizeFor (Some [basicAccount renv.alice]) renv.alice bob renv.registrar renv.vaultId None (Some 50.0) (days 1)
+  rvd <- R.vaultDisclosure renv
+  (rAt, rBefore) <- R.walletTimes renv
+  let redeemTo receiver label = trySubmit (actAs bob <> discloseMany [rvd]) do
+        exerciseCmd (toInterfaceContractId @VaultAsyncRedeem renv.vaultCid) Vault_RequestRedeem with
+          label; shares = 10.0; owner = basicAccount renv.alice; receiver = basicAccount receiver; minAssetsOut = None
+          requestedAt = rAt; requestedBefore = rBefore; deadline = None
+          actors = [bob]; extraArgs = under rauth (ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata)
+  failsWith "the receiver is not one the owner allows" =<< redeemTo bob "r1"
+  Right _ <- redeemTo renv.alice "r2"
+  pure ()

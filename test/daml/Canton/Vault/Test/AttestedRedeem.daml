@@ -5,19 +5,22 @@ import DA.Action (when)
 import DA.Assert ((===))
 import DA.Optional (fromSome, optionalToList)
 import DA.Foldable (forA_)
+import DA.TextMap qualified as TextMap
 import DA.Time (addRelTime, days, hours, seconds)
 import Daml.Script
 
 import Canton.Api.Vault.V1
+import Canton.Api.Vault.AsyncRedeem.V1
 import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Reference.QueuedRedeem qualified as R
 import Canton.Vault.Reference.Queue qualified as R
-import Canton.Vault.Reference.V1 (PeriodFlow(..), PriceEvidence(..), Pricing(..), RateAttestation(..))
+import Canton.Vault.Reference.V1 (PeriodFlow(..), PriceEvidence(..), Pricing(..), RateAttestation(..), shareHoldingsKey)
 import Canton.Vault.Test.CrossAdminSettlement (tokenArgs, lockedTokens)
 import Canton.Vault.Test.QueueSupport
 import Canton.Vault.Test.QueuedRedeem
 
 import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as V2
 import Splice.Api.Token.AllocationV2 qualified as V2
 import Splice.TokenStandard.Utils
 import Splice.Testing.Tokens.TestTokenV2.Holding (Token(..))
@@ -102,17 +105,26 @@ filled assets shares priceShares priceAssets = Withdrew with
 requestNow : Env -> Text -> Script Req
 requestNow env = requestOf env env.alice
 
+-- | The party reclaims the request's rest through the vault given, as the owner of the account given.
+reclaimFrom : Env -> ContractId R.ReferenceQueuedRedeemVault -> Optional Disclosure -> Party -> V2.Account -> Text -> Req -> Script (Either SubmitError TransactionTree)
+reclaimFrom env vaultCid vd party owner label req = do
+  held <- map fst <$> heldShares env
+  heldDs <- forA held $ \cid -> fromSome <$> queryDisclosure env.registrar cid
+  let args = tokenArgs env.shares
+      named = TextMap.fromList
+        [ (R.redeemRequestsKey, AV_List [AV_ContractId (toAnyContractId req.requestCid)])
+        , (shareHoldingsKey, AV_List (map (AV_ContractId . toAnyContractId) held)) ]
+  trySubmitTree (actAs party <> discloseMany (optionalToList vd <> [env.shares.disclosure] <> heldDs)) do
+    exerciseCmd (toInterfaceContractId @VaultAsyncRedeem vaultCid) Vault_ReclaimRedeem with
+      label; owner; actors = [party]
+      extraArgs = args with context = args.context with values = TextMap.union named args.context.values
+
+-- | The party reclaims the rest of its request r1, made from its basic account.
 reclaimAs : Env -> Party -> Req -> Script (Either SubmitError TransactionTree)
 reclaimAs env party req = do
   now <- current env
-  held <- map fst <$> heldShares env
-  heldDs <- forA held $ \cid -> fromSome <$> queryDisclosure env.registrar cid
   vd <- queryDisclosure env.registrar now.vaultCid
-  trySubmitTree (actAs party <> discloseMany (optionalToList vd <> [env.shares.disclosure] <> heldDs)) do
-    exerciseCmd req.requestCid R.QueuedRedeemRequest_Reclaim with
-      vaultCid = now.vaultCid
-      heldHoldingCids = map toInterfaceContractId held
-      shareExtraArgs = tokenArgs env.shares
+  reclaimFrom env now.vaultCid vd party (basicAccount party) "r1" req
 
 -- | A request filled in part: 40 of Alice's 100 shares paid, the other 60 held in the redemption account.
 partlyFilled : Script (Env, Party, Req)
@@ -270,10 +282,11 @@ heldRestIsNotDroppedOrRejected = script do
       exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_Reject with
         requestCids = [rest.requestCid]; reason = "receiver blocked"; shareExtraArgs = tokenArgs env.shares
 
--- | A reclaim names this vault, whose factories the registrar pinned; another vault's are refused.
+-- | A reclaim through another vault, even one under the same registrar, is refused.
 reclaimNamesThisVault : Script ()
 reclaimNamesThisVault = script do
   (env, _, rest) <- partlyFilled
+  passTime (window + days 1)
   Some vault <- queryContractId env.registrar env.vaultCid
   mallory <- allocateParty "mallory"
   sibling <- submit (actAs [env.registrar, env.custodian]) do
@@ -283,11 +296,52 @@ reclaimNamesThisVault = script do
                          shareInstrument = vault.shareInstrument with admin = mallory
                          pricing = OraclePricing with oracle = env.registrar; maxAge = days 1
                          executors = [env.registrar]
-  forA_ [(sibling, env.registrar, "vault.vaultId"), (foreign, mallory, "vault.vaultRegistrar")] $ \(other, keeper, reason) -> do
+  forA_ [(sibling, env.registrar, "request.vaultId"), (foreign, mallory, "request.vaultRegistrar")] $ \(other, keeper, reason) -> do
     d <- queryDisclosure keeper other
-    failsWith reason =<< trySubmit (actAs env.alice <> discloseMany (optionalToList d <> [env.shares.disclosure])) do
-      exerciseCmd rest.requestCid R.QueuedRedeemRequest_Reclaim with
-        vaultCid = other; heldHoldingCids = []; shareExtraArgs = tokenArgs env.shares
+    failsWith reason =<< reclaimFrom env other d env.alice (basicAccount env.alice) "r1" rest
+
+-- | A reclaim names the request's label and the account it was made from.
+reclaimNamesTheRequest : Script ()
+reclaimNamesTheRequest = script do
+  (env, _, rest) <- partlyFilled
+  passTime (window + days 1)
+  now <- current env
+  vd <- queryDisclosure env.registrar now.vaultCid
+  failsWith "request.label" =<< reclaimFrom env now.vaultCid vd env.alice (basicAccount env.alice) "r2" rest
+  let savings = V2.Account with owner = Some env.alice; provider = None; id = "savings"
+  failsWith "request.sender" =<< reclaimFrom env now.vaultCid vd env.alice savings "r1" rest
+
+-- | The rest goes back to the account the escrow came from, not the owner's basic account.
+reclaimReturnsToTheEscrowedAccount : Script ()
+reclaimReturnsToTheEscrowedAccount = script do
+  (env, oracle) <- setupOracle
+  let savings = V2.Account with owner = Some env.alice; provider = None; id = "savings"
+      inAccount account = do
+        held <- query @Token env.alice
+        pure (sum [h.holding.amount | (_, h) <- held, h.holding.account == account, h.holding.instrumentId == sharesId env, h.holding.lock == None])
+  saved <- submit (actAs [env.alice, env.registrar]) do
+    createCmd Token with holding = V2.HoldingView with account = savings; instrumentId = sharesId env; amount = 100.0; lock = None; meta = emptyMetadata
+  basicBefore <- inAccount (basicAccount env.alice)
+  now <- current env
+  vd <- queryDisclosure env.registrar now.vaultCid
+  (requestedAt, requestedBefore) <- walletTimes now
+  _ <- submit (actAs env.alice <> discloseMany (optionalToList vd)) do
+    exerciseCmd (toInterfaceContractId @VaultAsyncRedeem now.vaultCid) Vault_RequestRedeem with
+      owner = savings; label = "r1"; shares = 100.0; receiver = basicAccount env.alice; minAssetsOut = None
+      requestedAt; requestedBefore; deadline = None
+      actors = [env.alice]; extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+  (cid, r) <- published env env.alice "r1"
+  escrowed <- allocateWith env.shares env.alice r.escrow r.settlement [toInterfaceContractId saved]
+  receiving <- receiptAsRequested env r
+  Right _ <- bindAs env env.venue cid escrowed receiving
+  req <- requestNow env "r1"
+  Right env <- rollAt env oracle 1.0 [(1, 0.4)]
+  Right _ <- fillTree env [req]
+  rest <- requestNow env "r1"
+  passTime (window + days 1)
+  Right _ <- reclaimFrom env env.vaultCid vd env.alice savings "r1" rest
+  inAccount savings >>= (=== 60.0)
+  inAccount (basicAccount env.alice) >>= (=== basicBefore)
 
 -- | A request's minimum applies pro rata to each part filled, and to the rest.
 minimumAppliesProRata : Script ()

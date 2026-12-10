@@ -29,9 +29,11 @@ import Canton.Api.Vault.AsyncRedeem.V1
 -- delegate. Each choice needs both the vault's registrar and the delegate, and
 -- the delegate among the actors, so only the vault, on the delegate's call, can
 -- use it. The delegate pays in only from accounts the owner owns, and chooses
--- the receiver; a vault whose registry needs an account's provider to act may
--- refuse it. Each allowance is spent by every action it covers. The owner
--- revokes it by archiving it, which takes effect at once.
+-- the receiver, among `allowedReceivers` if the owner set them; a vault whose
+-- registry needs an account's provider to act may refuse it. Each allowance is
+-- spent by every action it covers, a request's when it is made; a request
+-- rejected, cancelled or expired does not give it back. The owner revokes the
+-- authorization by archiving it, which takes effect at once.
 template VaultDelegateAuth
   with
     owner : Party
@@ -48,6 +50,8 @@ template VaultDelegateAuth
     redeemAllowance : Optional Decimal
       -- ^ The shares the delegate may still pay out, across withdrawals,
       -- redemptions and redeem requests; `None` if it may not redeem.
+    allowedReceivers : Optional [Account]
+      -- ^ The only accounts the delegate's actions may pay; `None` for any.
     expiresAt : Time
       -- ^ The time the authorization stops working.
     meta : Metadata
@@ -74,6 +78,7 @@ template VaultDelegateAuth
         requireCalledBy this actors
         requireVault this vaultCid
         requireOwned this sender
+        requireReceiver this receiver
         result <- exercise vaultCid Vault_Deposit with priceCid; assets; sender; receiver; minSharesOut; actors = [owner, delegate]; extraArgs
         left <- spend "deposit" depositAllowance result.assets
         next <- create this with depositAllowance = left
@@ -96,6 +101,7 @@ template VaultDelegateAuth
         requireCalledBy this actors
         requireVault this vaultCid
         requireOwned this sender
+        requireReceiver this receiver
         result <- exercise vaultCid Vault_Mint with priceCid; shares; sender; receiver; maxAssetsIn; actors = [owner, delegate]; extraArgs
         left <- spend "deposit" depositAllowance result.assets
         next <- create this with depositAllowance = left
@@ -118,6 +124,7 @@ template VaultDelegateAuth
         requireCalledBy this actors
         requireVault this vaultCid
         requireOwned this from
+        requireReceiver this receiver
         result <- exercise vaultCid Vault_Withdraw with priceCid; assets; owner = from; receiver; maxSharesIn; actors = [owner, delegate]; extraArgs
         left <- spend "redeem" redeemAllowance result.shares
         next <- create this with redeemAllowance = left
@@ -140,6 +147,7 @@ template VaultDelegateAuth
         requireCalledBy this actors
         requireVault this vaultCid
         requireOwned this from
+        requireReceiver this receiver
         result <- exercise vaultCid Vault_Redeem with priceCid; shares; owner = from; receiver; minAssetsOut; actors = [owner, delegate]; extraArgs
         left <- spend "redeem" redeemAllowance result.shares
         next <- create this with redeemAllowance = left
@@ -165,6 +173,7 @@ template VaultDelegateAuth
         requireCalledBy this actors
         requireVault this (toInterfaceContractId vaultCid)
         requireOwned this sender
+        requireReceiver this receiver
         left <- spend "deposit" depositAllowance assets
         result <- exercise vaultCid Vault_RequestDeposit with label; assets; sender; receiver; minSharesOut; requestedAt; requestedBefore; deadline; actors = [owner, delegate]; extraArgs
         next <- create this with depositAllowance = left
@@ -190,6 +199,7 @@ template VaultDelegateAuth
         requireCalledBy this actors
         requireVault this (toInterfaceContractId vaultCid)
         requireOwned this from
+        requireReceiver this receiver
         left <- spend "redeem" redeemAllowance shares
         result <- exercise vaultCid Vault_RequestRedeem with label; shares; owner = from; receiver; minAssetsOut; requestedAt; requestedBefore; deadline; actors = [owner, delegate]; extraArgs
         next <- create this with redeemAllowance = left
@@ -211,6 +221,12 @@ requireCalledBy auth actors = assertMsg "the delegate is not among the actors" (
 requireOwned : VaultDelegateAuth -> Account -> Update ()
 requireOwned auth account =
   assertMsg "the account is not the owner's" (account.owner == Some auth.owner)
+
+-- | Fails unless the owner allows the delegate to pay the receiver.
+requireReceiver : VaultDelegateAuth -> Account -> Update ()
+requireReceiver auth receiver = case auth.allowedReceivers of
+  None -> pure ()
+  Some allowed -> assertMsg "the receiver is not one the owner allows" (receiver `elem` allowed)
 
 -- | What is left of an allowance after spending `amount` of it.
 spend : Text -> Optional Decimal -> Decimal -> Update (Optional Decimal)

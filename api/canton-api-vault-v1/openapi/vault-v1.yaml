@@ -97,6 +97,8 @@ paths:
               - "redeem"
               - "request-deposit"
               - "request-redeem"
+              - "reclaim-deposit"
+              - "reclaim-redeem"
       requestBody:
         required: true
         content:
@@ -209,12 +211,28 @@ components:
             Absent if the vault charges none.
           type: integer
           minimum: 0
+        changeNotice:
+          description: |
+            The least time, as an ISO 8601 duration, by which the vault lists a
+            change that can harm its holders before applying it: a rise in any
+            fee, a longer `settlementDeadlineWindow`, adding or replacing an
+            executor, or a change to any of the `canton-vault/*` keys in its
+            `AsyncView` meta. It may be zero. A change that only protects holders, such as pausing, lowering
+            a cap or cutting a fee, may apply at once, and so may removing an
+            executor in an emergency, such as when it is compromised.
+          type: string
+        requestFeeRule:
+          description: |
+            How the vault sets the fee on each fill, for a queued direction whose
+            `canton-vault/request-fee` is `rule`; never more than the fee its
+            `VaultView` showed when the request was made. Absent otherwise.
+          type: string
         pendingChanges:
           description: |
             The changes the vault has scheduled. The vault MUST NOT apply a
             listed change before its `effectiveAt`, and MUST remove it once it
-            takes effect or is withdrawn. A change it hasn't listed carries no
-            such promise.
+            takes effect or is withdrawn. A change that can harm holders MUST
+            be listed at least `changeNotice` before it applies.
           type: array
           items:
             $ref: "#/components/schemas/PendingChange"
@@ -222,6 +240,7 @@ components:
         - vaultId
         - view
         - disclosedContract
+        - changeNotice
 
     PauseInfo:
       description: |
@@ -258,6 +277,13 @@ components:
             Timestamp from which the change applies.
           type: string
           format: date-time
+        disclosedContract:
+          description: |
+            The contract that schedules the change on the ledger, such as a
+            governance action or timelock, for a wallet to check the listing
+            against; absent if no contract schedules it.
+          allOf:
+            - $ref: "#/components/schemas/DisclosedContract"
       required:
         - field
         - value

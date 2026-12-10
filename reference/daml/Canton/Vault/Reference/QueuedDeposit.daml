@@ -110,6 +110,7 @@ template ReferenceQueuedDepositVault
         pure (sum amounts)
 
       vault_requestDepositExtraObservers _arg = []
+      vault_reclaimDepositImpl _self _arg = fail "deposits are filled whole, so no request has a rest to reclaim"
       vault_publicPendingDepositRequestImpl _self arg = do
         require "a party reads only its own requests" (any (\p -> arg.account.owner == Some p) arg.actors)
         pendingDepositRequest (toInterface @VaultAsyncDeposit this) arg.requestId arg.account arg.extraArgs

@@ -1,0 +1,96 @@
+-- | A queued vault open only to some parties: the evidence gates deposit requests, as it gates deposits.
+module Canton.Vault.Test.QueuedEligibility where
+
+import DA.Assert ((===))
+import DA.Optional (fromSome)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, hours)
+import Daml.Script hiding (AnyContractId)
+
+import Canton.Api.Vault.V1
+import Canton.Api.Vault.AsyncDeposit.V1
+import Canton.Vault.Reference.Queue (queuedRequestId)
+import Canton.Vault.Reference.QueuedDeposit qualified as Q
+import Canton.Vault.Reference.V1 (custodianOwner)
+import Canton.Vault.Test.Eligibility (Gate(..), accepted, credential, eligibleFor, withEvidence)
+import Canton.Vault.Test.Limits (failsWith)
+import Canton.Vault.Test.QueuedDeposit (Env(..), setup)
+
+import Splice.Api.Token.MetadataV1
+import Splice.TokenStandard.Utils
+
+-- | A queued-deposit reference vault that takes deposit requests only for receivers with evidence it accepts.
+template GatedQueuedVault
+  with
+    vault : Q.ReferenceQueuedDepositVault
+    gate : Gate
+  where
+    signatory vault.vaultRegistrar, custodianOwner vault.custodian
+    observer vault.executors
+
+    interface instance Vault for GatedQueuedVault where
+      view = let v = view (innerQ this) in v with
+        meta = Metadata with values = TextMap.insert eligibilityKey (accepted gate) v.meta.values
+      convertToShares = convertToShares (innerQ this)
+      convertToAssets = convertToAssets (innerQ this)
+      maxDeposit = maxDeposit (innerQ this)
+      maxMint = maxMint (innerQ this)
+      maxWithdraw = maxWithdraw (innerQ this)
+      maxRedeem = maxRedeem (innerQ this)
+      previewDeposit = previewDeposit (innerQ this)
+      previewMint = previewMint (innerQ this)
+      previewWithdraw = previewWithdraw (innerQ this)
+      previewRedeem = previewRedeem (innerQ this)
+
+      vault_depositExtraObservers _arg = []
+      vault_mintExtraObservers _arg = []
+      vault_withdrawExtraObservers _arg = []
+      vault_redeemExtraObservers _arg = []
+
+      vault_depositImpl = vault_depositImpl (innerQ this)
+      vault_mintImpl = vault_mintImpl (innerQ this)
+      vault_withdrawImpl = vault_withdrawImpl (innerQ this)
+      vault_redeemImpl = vault_redeemImpl (innerQ this)
+      vault_publicFetchImpl _self _arg = pure (view (toInterface @Vault this))
+      vault_publicConvertToAssetsImpl _self arg = convertToAssets (toInterface @Vault this) arg.priceCid arg.shares
+
+    interface instance VaultAsyncDeposit for GatedQueuedVault where
+      view = view (asyncQ this)
+      pendingDepositRequest = pendingDepositRequest (asyncQ this)
+      vault_requestDepositExtraObservers _arg = []
+      vault_reclaimDepositImpl _self _arg = fail "deposits are filled whole, so no request has a rest to reclaim"
+      vault_publicPendingDepositRequestImpl = vault_publicPendingDepositRequestImpl (asyncQ this)
+      vault_requestDepositImpl self arg = do
+        ok <- case arg.receiver.owner of
+          None -> pure False
+          Some party -> eligibleFor gate vault.vaultRegistrar vault.vaultId party arg.extraArgs
+        assertMsg "the party is not eligible" ok
+        vault_requestDepositImpl (asyncQ this) self arg
+
+innerQ : GatedQueuedVault -> Vault
+innerQ = toInterface . (.vault)
+
+asyncQ : GatedQueuedVault -> VaultAsyncDeposit
+asyncQ = toInterface . (.vault)
+
+-- | A credentialed party's deposit request is taken; without the credential it is refused.
+aGatedQueueTakesRequestsOnlyWithEvidence : Script ()
+aGatedQueueTakesRequestsOnlyWithEvidence = script do
+  env <- setup
+  kyc <- allocateParty "kyc"
+  Some v <- queryContractId env.registrar env.vaultCid
+  g <- submit (actAs [env.registrar, env.custodian]) $
+    archiveCmd env.vaultCid *> createCmd GatedQueuedVault with vault = v; gate = Credentials with issuers = [kyc]; claim = "accredited"
+  gd <- fromSome <$> queryDisclosure env.registrar g
+  cred <- credential kyc env.alice "accredited"
+  now <- getTime
+  let request evidence = trySubmit (actAs env.alice <> discloseMany [gd]) do
+        exerciseCmd (toInterfaceContractId @VaultAsyncDeposit g) Vault_RequestDeposit with
+          sender = basicAccount env.alice; label = "r1"; assets = 10.0; receiver = basicAccount env.alice; minSharesOut = None
+          requestedAt = now; requestedBefore = addRelTime now (hours 1); deadline = None; actors = [env.alice]
+          extraArgs = withEvidence evidence (ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata)
+  failsWith "the party is not eligible" =<< request []
+  Right result <- request [toAnyContractId cred]
+  result.requestId === queuedRequestId
+  Some gv <- queryContractId env.registrar g
+  TextMap.lookup eligibilityKey (view (toInterface @Vault gv)).meta.values === Some "credential: accredited"

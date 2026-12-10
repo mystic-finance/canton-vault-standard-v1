@@ -42,6 +42,7 @@ APIs and `daml-script`. It knows nothing about any particular implementation.
 | `fillsNameTheirPriceAndBatch` | Each fill names a batch no fill in another transaction shares, and the price and fee its shares follow from. |
 | `requestIdsKeepTheirPromise` | A direction's requests take the id `0` all or none, and two sharing another id are filled together, at one rate. |
 | `shortfallsFollowTheFillOrder` | A vault declaring `oldest-first` or `pro-rata`, run short by half of two equal requests of different ids, fills the older whole and the newer not at all, or each by half. |
+| `partlyFilledRestsAreReclaimed` | A request filled in part through `shortfall` has its rest returned by the direction's reclaim choice at its deadline, and not before; the request is then gone. |
 | `pendingRebuildsFromEvents` | What a request has queued, rebuilt from the events alone, equals the pending methods at every step. |
 | `delegatesActWithinTheirAllowance` | `VaultDelegateAuth` works against the vault, and its allowance is spent. |
 
@@ -68,7 +69,8 @@ of driving a vault that the standard leaves to you:
   would, accepts a request's funding or returns the vault's refusal, fills, rejects, and names a party's
   requests for the pending methods. If you can, its `shortfall` opens a
   period able to pay only part of what is queued and fills as your fill order
-  says. Each returns the transaction trees it submitted, so the suite can read
+  says, and its `reclaim` serves the context for taking back the rest of a
+  request filled in part. Each returns the transaction trees it submitted, so the suite can read
   your events.
 - `issue` is for test environments where a deposit can't complete through the
   vault, for example a registry that needs the custodian's consent. It gives a
@@ -101,6 +103,7 @@ The slippage failure waits on a decision about the standard: the suite
 matches the `vaultSlippageExceeded` text, and if the standard moves to a
 structured error, the check moves with it.
 
-Partial fills are checked only through `shortfall`, for a vault declaring
-`oldest-first` or `pro-rata`, so the rule that requests sharing an id fill in
+Partial fills are checked only through `shortfall`: their order for a vault
+declaring `oldest-first` or `pro-rata`, and their reclaim if `reclaim` is
+given, so the rule that requests sharing an id fill in
 the same proportion isn't: how and when a vault fills in part is its own.

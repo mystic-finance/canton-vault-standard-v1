@@ -31,6 +31,7 @@ properties =
   , ("actionsFailWhenThePeriodEnds", actionsFailWhenThePeriodEnds)
   , ("publicReadsServeTheView", publicReadsServeTheView)
   , ("pricesDoNotOverlap", pricesDoNotOverlap)
+  , ("pricesLeaveTheVaultInPlace", pricesLeaveTheVaultInPlace)
   , ("instantActionsAreReported", instantActionsAreReported)
   , ("queuedDirectionsHaveNoInstantPath", queuedDirectionsHaveNoInstantPath)
   , ("requestsPublishTheirTerms", requestsPublishTheirTerms)
@@ -45,8 +46,10 @@ properties =
   , ("fillFeesStayWithinTheirCap", fillFeesStayWithinTheirCap)
   , ("requestIdsKeepTheirPromise", requestIdsKeepTheirPromise)
   , ("shortfallsFollowTheFillOrder", shortfallsFollowTheFillOrder)
+  , ("partlyFilledRestsAreReclaimed", partlyFilledRestsAreReclaimed)
   , ("pendingRebuildsFromEvents", pendingRebuildsFromEvents)
-  , ("delegatesActWithinTheirAllowance", delegatesActWithinTheirAllowance) ]
+  , ("delegatesActWithinTheirAllowance", delegatesActWithinTheirAllowance)
+  , ("delegatesPayOnlyTheReceiversNamed", delegatesPayOnlyTheReceiversNamed) ]
 
 -- | Runs every property in turn, stopping at the first that fails.
 conformance : Harness -> Script ()

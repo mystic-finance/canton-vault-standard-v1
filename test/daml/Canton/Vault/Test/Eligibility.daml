@@ -111,7 +111,11 @@ accepted Access = "access contract"
 
 -- | Whether the evidence named under the eligibility key shows the party may deposit.
 eligible : GatedVault -> Party -> ExtraArgs -> Update Bool
-eligible v party extraArgs = case v.gate of
+eligible v = eligibleFor v.gate v.vault.vaultRegistrar v.vault.vaultId
+
+-- | Whether the evidence shows the party may deposit into the vault with this registrar and id.
+eligibleFor : Gate -> Party -> Text -> Party -> ExtraArgs -> Update Bool
+eligibleFor gate registrar vaultId party extraArgs = case gate of
   Credentials issuers claim -> do
     cids <- getContractIds eligibilityKey extraArgs.context
     oks <- forA cids $ \cid -> do
@@ -123,7 +127,7 @@ eligible v party extraArgs = case v.gate of
     cids <- getContractIds eligibilityKey extraArgs.context
     oks <- forA cids $ \cid -> do
       a <- fetch @VaultAccess cid
-      pure (a.vaultRegistrar == v.vault.vaultRegistrar && a.vaultId == v.vault.vaultId && a.holder == party)
+      pure (a.vaultRegistrar == registrar && a.vaultId == vaultId && a.holder == party)
     pure (or oks)
 
 -- | Whether the account's owner is eligible; an account with no owner never is.

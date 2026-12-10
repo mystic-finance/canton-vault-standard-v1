@@ -26,7 +26,7 @@ import Canton.Vault.Test.QueuedDeposit qualified as QD
 import Canton.Vault.Test.QueuedRedeem qualified as QR
 import Canton.Vault.Test.AttestedRedeem qualified as AR
 import Canton.Vault.Testing.V1.Harness
-import Canton.Vault.Testing.V1.Queued (shortfallsFollowTheFillOrder)
+import Canton.Vault.Testing.V1.Queued (partlyFilledRestsAreReclaimed, shortfallsFollowTheFillOrder)
 import Canton.Vault.Testing.V1.Suite qualified as Suite
 
 import Splice.Api.Token.MetadataV1
@@ -264,6 +264,7 @@ queuedDepositDeployment env = Deployment with
         extraArgs = QD.requestArgs [cid | (cid, r) <- live, r.vaultId == env.vaultId, r.sender == account]
         disclosures = []
     shortfall = None
+    reclaim = None
   issue = None
   lockShares = Some (lockTokens env.registrar (QD.sharesId env))
 
@@ -321,6 +322,19 @@ queuedRedeemDeployment env = Deployment with
         extraArgs = QR.requestArgs [cid | (cid, r) <- live, r.vaultId == env.vaultId, r.sender == account]
         disclosures = []
     shortfall = None
+    reclaim = Some $ \account label -> do
+      live <- query @R.QueuedRedeemRequest env.registrar
+      held <- map fst <$> AR.heldShares env
+      heldDs <- disclosed env.registrar held
+      vd <- QR.vaultDisclosure env
+      let ids cids = AV_List [AV_ContractId (toAnyContractId c) | c <- cids]
+          args = tokenArgs env.shares
+          named = TextMap.fromList
+            [ (R.redeemRequestsKey, ids [cid | (cid, r) <- live, r.vaultId == env.vaultId, r.sender == account, r.label == label])
+            , (shareHoldingsKey, ids held) ]
+      pure Prepared with
+        extraArgs = args with context = args.context with values = TextMap.union named args.context.values
+        disclosures = [vd, env.shares.disclosure] <> heldDs
   -- The test token needs the custodian's consent to receive, so the operator issues shares and books the flow.
   issue = Some $ \party assets -> do
     now <- QR.current env
@@ -410,3 +424,6 @@ queuedRedeemVaultConforms = Suite.conformance referenceQueuedRedeem
 oracleRedeemSharesAShortfallOldestFirst, oracleRedeemSharesAShortfallProRata : Script ()
 oracleRedeemSharesAShortfallOldestFirst = shortfallsFollowTheFillOrder (referenceOracleRedeem "oldest-first")
 oracleRedeemSharesAShortfallProRata = shortfallsFollowTheFillOrder (referenceOracleRedeem "pro-rata")
+
+oracleRedeemReturnsTheRest : Script ()
+oracleRedeemReturnsTheRest = partlyFilledRestsAreReclaimed (referenceOracleRedeem "pro-rata")

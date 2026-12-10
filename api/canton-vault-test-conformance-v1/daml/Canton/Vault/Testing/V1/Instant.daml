@@ -503,6 +503,16 @@ publicReadsServeTheView h = withHistory h plainConfig 71 $ \d -> do
       public === worth
 
 -- | A new period's price starts no earlier than it is published, and the last one is gone or ended by then.
+-- | A price is a contract of its own, and publishing the next leaves the vault contract in place.
+pricesLeaveTheVaultInPlace : Harness -> Script ()
+pricesLeaveTheVaultInPlace h = withHistory h plainConfig 79 $ \d -> do
+  vaultCid <- d.vault
+  priceCid <- d.price
+  assertMsg "the price is a contract apart from the vault" (coerceContractId priceCid /= vaultCid)
+  _ <- d.nextPeriod
+  after <- d.vault
+  assertMsg "publishing the next price leaves the vault contract in place" (after == vaultCid)
+
 pricesDoNotOverlap : Harness -> Script ()
 pricesDoNotOverlap h = withHistory h plainConfig 73 $ \d -> do
   oldCid <- d.price

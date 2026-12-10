@@ -1,8 +1,9 @@
 -- | Properties of `VaultAsyncDeposit` and `VaultAsyncRedeem`, and of the events a vault with a queue must report.
 module Canton.Vault.Testing.V1.Queued where
 
-import DA.Action (when)
+import DA.Action (void, when)
 import DA.Assert ((===))
+import DA.Either (isLeft)
 import DA.Foldable (forA_)
 import DA.List (dedup, head)
 import DA.Optional (isSome)
@@ -14,6 +15,8 @@ import Daml.Script
 import Splice.Api.Token.AllocationRequestV2
 
 import Canton.Api.Vault.V1
+import Canton.Api.Vault.AsyncDeposit.V1
+import Canton.Api.Vault.AsyncRedeem.V1
 import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Testing.V1.Flow
 import Canton.Vault.Testing.V1.Harness
@@ -324,6 +327,48 @@ shortfallsFollowTheFillOrder h = eachQueuedDirection h $ \d q deposits -> do
         let expected = if order == "oldest-first" then (0.0, 10.0) else (5.0, 5.0)
         assertMsg (order <> " leaves " <> show expected <> " queued, not " <> show left) (left == expected)
     _ -> skip (h.name <> " declares no fill order to check, or can't run short")
+
+-- | R4: the rest of a request filled in part goes back, after the request's deadline and not before, to the account
+-- it was escrowed from, through the direction's reclaim choice, and the request ends.
+partlyFilledRestsAreReclaimed : Harness -> Script ()
+partlyFilledRestsAreReclaimed h = eachQueuedDirection h $ \d q deposits -> case (q.shortfall, q.reclaim) of
+  (Some runShort, Some reclaim) -> do
+    alice <- allocateParty "alice"
+    let me = basic alice
+    provide d deposits alice 10.0
+    r <- succeeded "a request" =<< requestIn d deposits alice alice "partly" 10.0 None
+    funded <- fundRequest q r
+    _ <- runShort 4.0
+    left <- pendingOf d q deposits r.requestId me
+    if left <= 0.0 || left >= 10.0 then skip "the shortfall filled the request whole or not at all" else do
+      v <- viewOf d
+      let ref = RequestRef r.requestId "partly"
+          events = eventsOf v (reportsIn (r.trees <> funded))
+          attempt = do
+            p <- reclaim me "partly"
+            vaultCid <- d.vault
+            trySubmitTree (actAs alice <> discloseMany p.disclosures) $ if deposits
+              then void $ exerciseCmd (coerceContractId vaultCid : ContractId VaultAsyncDeposit) Vault_ReclaimDeposit with
+                label = "partly"; sender = me; actors = [alice]; extraArgs = p.extraArgs
+              else void $ exerciseCmd (coerceContractId vaultCid : ContractId VaultAsyncRedeem) Vault_ReclaimRedeem with
+                label = "partly"; owner = me; actors = [alice]; extraArgs = p.extraArgs
+      case [t | DepositRequested x _ t <- events, x == ref] <> [t | RedeemRequested x _ t <- events, x == ref] of
+        [] -> abort "the vault reported no accepted request with its deadline"
+        deadline :: _ -> do
+          before <- receivedBy d (not deposits) alice
+          now <- getTime
+          when (now < deadline) do
+            setTime (addRelTime deadline (microseconds (-1)))
+            early <- attempt
+            assertMsg "the rest is reclaimed before the request's deadline" (isLeft early)
+          setTime deadline
+          _ <- succeeded "reclaiming the rest after the deadline" =<< attempt
+          back <- (\x -> x - before) <$> receivedBy d (not deposits) alice
+          assertMsg ("a reclaim returns " <> show back <> ", not the " <> show left <> " left") (back == left)
+          pendingOf d q deposits r.requestId me >>= (=== 0.0)
+          again <- attempt
+          assertMsg "the rest is reclaimed twice" (isLeft again)
+  _ -> skip (h.name <> " can't run short, or never fills a request in part")
 
 -- What a request still has queued at `now`, from the vault's events alone.
 rebuilt : Time -> RequestRef -> [VaultEvent] -> Decimal

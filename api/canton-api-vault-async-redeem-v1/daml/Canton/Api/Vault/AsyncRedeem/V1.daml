@@ -25,10 +25,11 @@ import Canton.Api.Vault.V1
 -- registry.
 --
 -- A vault may fill a request in parts. It MUST NOT fill a part for less of the
--- underlying than that part's share of the requester's minimum, and the
--- unfilled rest MUST stay recoverable by the requester alone by the request's
--- deadline. How and when the executors fill requests is the vault's own; its
--- `AsyncView` says when they are priced.
+-- underlying than that part's share of the requester's minimum, and once the
+-- request's deadline has passed the requester MUST be able to take back the
+-- unfilled rest on their own, through `Vault_ReclaimRedeem`. How and when the
+-- executors fill requests is the vault's own; its `AsyncView` says when they
+-- are priced.
 --
 -- A vault implementing this interface MUST report its events through a
 -- `VaultEventLog`.
@@ -46,6 +47,7 @@ interface VaultAsyncRedeem requires Vault where
   vault_requestRedeemImpl : ContractId VaultAsyncRedeem -> Vault_RequestRedeem -> Update Vault_RequestRedeemResult
   vault_requestRedeemExtraObservers : Vault_RequestRedeem -> [Party]
   vault_publicPendingRedeemRequestImpl : ContractId VaultAsyncRedeem -> Vault_PublicPendingRedeemRequest -> Update Decimal
+  vault_reclaimRedeemImpl : ContractId VaultAsyncRedeem -> Vault_ReclaimRedeem -> Update Vault_ReclaimRedeemResult
 
   nonconsuming choice Vault_RequestRedeem : Vault_RequestRedeemResult
     -- ^ Queue a redemption of `shares` from `owner`, paying `receiver` the
@@ -72,8 +74,10 @@ interface VaultAsyncRedeem requires Vault where
         -- standard's `Transfer`. Implementations MUST fail if it is after the
         -- ledger time.
       requestedBefore : Time
-        -- ^ The time the request must be made and funded by, which its pricing
-        -- counts from. Implementations MUST fail at or after it.
+        -- ^ The time the request must be made and funded by; under
+        -- `period-close` pricing, the request is priced at the first price
+        -- whose `validFrom` is at or after it. Implementations MUST fail at or
+        -- after it.
       deadline : Optional Time
         -- ^ The requester's deadline, or `None` for `requestedBefore` plus the
         -- vault's `settlementDeadlineWindow`. Implementations MUST fail one
@@ -109,6 +113,42 @@ interface VaultAsyncRedeem requires Vault where
         -- ^ The requests to count, as `pendingRedeemRequest` takes them.
     controller actors
     do vault_publicPendingRedeemRequestImpl this self arg
+
+  nonconsuming choice Vault_ReclaimRedeem : Vault_ReclaimRedeemResult
+    -- ^ Return the shares not yet filled of a request filled in part to the
+    -- account they were escrowed from, once the request's deadline has passed,
+    -- and end the request.
+    --
+    -- Implementations MUST fail before the deadline, and MUST return the shares
+    -- to the request's `owner` account. A request never filled in part has
+    -- nothing to reclaim: its escrow is withdrawn with the token standard's
+    -- `Allocation_Withdraw`. A vault that never fills in parts MAY always fail.
+    with
+      label : Text
+        -- ^ The requester's label for the request.
+      owner : Account
+        -- ^ The account the request's shares were escrowed from.
+      actors : [Party]
+        -- ^ The parties executing the reclaim.
+        --
+        -- Implementations MUST check that these parties include those of
+        -- `owner`.
+      extraArgs : ExtraArgs
+        -- ^ The request, and the context the vault needs, as its API serves
+        -- them for the choice.
+    controller actors
+    do vault_reclaimRedeemImpl this self arg
+
+-- | The result of `Vault_ReclaimRedeem`.
+data Vault_ReclaimRedeemResult = Vault_ReclaimRedeemResult with
+    shares : Decimal
+      -- ^ The shares returned.
+    holdingCids : [ContractId Holding]
+      -- ^ The holdings created for the owner, if the registry represents them
+      -- on-ledger.
+    meta : Metadata
+      -- ^ Additional metadata specific to the reclaim, used for extensibility.
+  deriving (Show, Eq, Serializable)
 
 -- | The result of `Vault_RequestRedeem`.
 data Vault_RequestRedeemResult = Vault_RequestRedeemResult with
