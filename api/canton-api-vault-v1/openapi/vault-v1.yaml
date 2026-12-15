@@ -192,11 +192,36 @@ components:
         paused:
           description: |
             Indicates whether the vault is currently paused: some or all of its
-            actions are refused. Its max methods say which.
+            actions are refused.
           type: boolean
           default: false
         pauseInfo:
           $ref: "#/components/schemas/PauseInfo"
+        depositLimit:
+          description: |
+            Decimal encoded most of the underlying one `Vault_Deposit` can pay
+            in, for any account. A deposit above it fails; one within it may
+            still fail for the account. Absent if deposits are queued or the
+            vault doesn't report it.
+          type: string
+        redeemLimit:
+          description: |
+            Decimal encoded most shares one `Vault_Redeem` can burn, for any
+            account. A redemption above it fails; one within it may still fail
+            for the account. Absent if redemptions are queued or the vault
+            doesn't report it.
+          type: string
+        depositCapRemaining:
+          description: |
+            Decimal encoded underlying the vault can still take in before its
+            deposit cap. Absent if it has no cap or doesn't report it.
+          type: string
+        limitsAsOf:
+          description: |
+            The timestamp when `depositLimit`, `redeemLimit` and
+            `depositCapRemaining` were last computed.
+          type: string
+          format: date-time
         performanceFeeBps:
           description: |
             The share of the vault's gains it takes as a fee, in basis points.

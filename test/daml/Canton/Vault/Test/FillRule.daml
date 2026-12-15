@@ -1,0 +1,152 @@
+-- | A fill rule the executors create once, through which any party fills a queued deposit vault's requests.
+module Canton.Vault.Test.FillRule where
+
+import DA.Assert ((===))
+import Daml.Script
+
+import Canton.Api.Vault.V1
+import Canton.Vault.Reference.QueuedDeposit qualified as Q
+import Canton.Vault.Reference.Queue qualified as Q
+import Canton.Vault.Test.CrossAdminSettlement (tokenArgs, lockedTokens)
+import Canton.Vault.Test.QueueSupport (failsWith)
+import Canton.Vault.Test.QueuedDeposit
+
+import Splice.Api.Token.MetadataV1 (ExtraArgs)
+import Splice.Testing.Tokens.TestTokenV2.Allocation (TokenAllocationV2)
+
+-- | The executors' standing consent to fills of one vault, on terms fixed when they created it.
+template FillRule
+  with
+    executors : [Party]
+    vaultRegistrar : Party
+    vaultId : Text
+    feeBps : Optional Int
+      -- ^ The fee every fill names, for a vault that charges by rule.
+  where
+    signatory executors
+
+    nonconsuming choice FillRule_Fill : ()
+      with
+        caller : Party
+        vaultCid : ContractId Q.ReferenceQueuedDepositVault
+        priceCid : ContractId VaultPrice
+        requestCids : [ContractId Q.QueuedDepositRequest]
+        priceCids : [ContractId Q.PeriodPrice]
+        underlyingExtraArgs : ExtraArgs
+        shareExtraArgs : ExtraArgs
+      controller caller
+      do
+        vault <- fetch vaultCid
+        assertMsg "the rule's vault" (vault.vaultRegistrar == vaultRegistrar && vault.vaultId == vaultId)
+        names <- forA requestCids $ \cid -> do
+          r <- fetch cid
+          pure (partyToText r.requester <> "/" <> r.label)
+        exercise vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
+          priceCid; requestCids; priceCids; feeBps; underlyingExtraArgs; shareExtraArgs
+          batch = "rule:" <> mconcat (map (<> ";") names)
+
+-- | The executors' one vote: the rule for the vault in the environment.
+ruleFor : Env -> Text -> Script (ContractId FillRule)
+ruleFor env vaultId = submit env.venue do
+  createCmd FillRule with
+    executors = [env.venue]; vaultRegistrar = env.registrar; vaultId; feeBps = env.fillFeeBps
+
+-- | Everything a party outside the vault needs shown to fill the requests through the rule.
+disclosuresFor : Env -> ContractId FillRule -> [Req] -> Script [Disclosure]
+disclosuresFor env ruleCid requests = do
+  Some rule <- queryDisclosure env.venue ruleCid
+  vd <- vaultDisclosure env
+  pd <- priceDisclosure env
+  prices <- pricesOf env
+  struck <- forA prices $ \cid -> optional (abort "period price") pure =<< queryDisclosure env.registrar cid
+  held <- forA requests $ \r -> do
+    Some rd <- queryDisclosure env.registrar r.requestCid
+    Some q <- queryContractId env.registrar r.requestCid
+    Some ad <- queryDisclosure env.registrar q.anchor
+    Some ud <- queryDisclosure env.usd.admin (coerceContractId r.underlyingAllocation : ContractId TokenAllocationV2)
+    Some sd <- queryDisclosure env.registrar (coerceContractId r.shareAllocation : ContractId TokenAllocationV2)
+    pure [rd, ad, ud, sd]
+  locked <- lockedTokens env.usd (map (.underlyingAllocation) requests)
+  pure ([rule, vd, pd, env.usd.disclosure, env.shares.disclosure] <> struck <> concat held <> locked)
+
+fillThroughRule : Env -> Party -> ContractId FillRule -> [Req] -> Script (Either SubmitError ())
+fillThroughRule env caller ruleCid requests = do
+  now <- current env
+  shown <- disclosuresFor now ruleCid requests
+  prices <- pricesOf now
+  trySubmit (actAs caller <> discloseMany shown) do
+    exerciseCmd ruleCid FillRule_Fill with
+      caller
+      vaultCid = now.vaultCid
+      priceCid = toInterfaceContractId now.priceCid
+      requestCids = map (.requestCid) requests
+      priceCids = prices
+      underlyingExtraArgs = tokenArgs now.usd
+      shareExtraArgs = tokenArgs now.shares
+
+-- | A party outside the vault fills through the rule what it cannot fill directly.
+anyoneFillsThroughTheExecutorsRule : Script ()
+anyoneFillsThroughTheExecutorsRule = script do
+  env <- setup
+  keeper <- allocateParty "keeper"
+  (_, a) <- queueRequest env env.alice "r1" 100.0
+  (_, b) <- queueRequest env env.alice "r2" 50.0
+  ruleCid <- ruleFor env env.vaultId
+  ready <- readyToFill env [a, b]
+  shown <- disclosuresFor ready ruleCid [a, b]
+  batch <- batchFor ready [a, b]
+  failsWith "requires authorizers" =<< trySubmit (actAs keeper <> discloseMany shown) (fulfilCmd ready [a, b] [] batch)
+  Right () <- fillThroughRule ready keeper ruleCid [a, b]
+  tokens env (sharesId env) env.alice >>= (=== 150.0)
+  tokens env (usdId env) env.custodian >>= (=== 150.0)
+
+-- | The requester fills its own request through the rule.
+requesterFillsItsOwnRequest : Script ()
+requesterFillsItsOwnRequest = script do
+  env <- setup
+  (_, req) <- queueRequest env env.alice "r1" 100.0
+  ruleCid <- ruleFor env env.vaultId
+  ready <- readyToFill env [req]
+  Right () <- fillThroughRule ready env.alice ruleCid [req]
+  tokens env (sharesId env) env.alice >>= (=== 100.0)
+
+-- | A fill through the rule still holds each request to its minimum.
+theRuleHoldsTheMinimum : Script ()
+theRuleHoldsTheMinimum = script do
+  env <- setup
+  keeper <- allocateParty "keeper"
+  (_, req) <- requestFor env env.alice env.alice "r1" 100.0 (Some 101.0)
+  ruleCid <- ruleFor env env.vaultId
+  ready <- readyToFill env [req]
+  failsWith vaultSlippageExceeded =<< fillThroughRule ready keeper ruleCid [req]
+  tokens env (sharesId env) env.alice >>= (=== 0.0)
+
+-- | A rule fills only the vault it names.
+theRuleFillsOnlyItsVault : Script ()
+theRuleFillsOnlyItsVault = script do
+  env <- setup
+  keeper <- allocateParty "keeper"
+  (_, req) <- queueRequest env env.alice "r1" 100.0
+  ruleCid <- ruleFor env "another-vault"
+  ready <- readyToFill env [req]
+  failsWith "the rule's vault" =<< fillThroughRule ready keeper ruleCid [req]
+
+-- | Once the executors archive the rule, no one fills through it.
+anArchivedRuleFillsNothing : Script ()
+anArchivedRuleFillsNothing = script do
+  env <- setup
+  keeper <- allocateParty "keeper"
+  (_, req) <- queueRequest env env.alice "r1" 100.0
+  ruleCid <- ruleFor env env.vaultId
+  ready <- readyToFill env [req]
+  shown <- disclosuresFor ready ruleCid [req]
+  submit env.venue (archiveCmd ruleCid)
+  now <- current ready
+  prices <- pricesOf now
+  result <- trySubmit (actAs keeper <> discloseMany shown) do
+    exerciseCmd ruleCid FillRule_Fill with
+      caller = keeper; vaultCid = now.vaultCid; priceCid = toInterfaceContractId now.priceCid
+      requestCids = [req.requestCid]; priceCids = prices
+      underlyingExtraArgs = tokenArgs now.usd; shareExtraArgs = tokenArgs now.shares
+  failsWith "NotActive" result
+  tokens env (sharesId env) env.alice >>= (=== 0.0)

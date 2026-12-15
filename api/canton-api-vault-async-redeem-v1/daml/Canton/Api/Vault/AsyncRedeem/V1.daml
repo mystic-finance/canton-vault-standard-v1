@@ -21,8 +21,8 @@ import Canton.Api.Vault.V1
 -- and the escrow's settlement deadline MUST be the request's deadline, after
 -- which the requester can withdraw it. A vault MUST NOT accept a request's
 -- funding at or after its `requestedBefore`, so no one funds a request knowing
--- its price. A vault SHOULD settle only allocations created by the share
--- registry.
+-- its price. A vault SHOULD settle only allocations created by the
+-- registry of the instrument each moves.
 --
 -- A vault may fill a request in parts. It MUST NOT fill a part for less of the
 -- underlying than that part's share of the requester's minimum, and once the

@@ -16,7 +16,7 @@ properties =
   [ ("previewsMatchActions", previewsMatchActions)
   , ("conversionsBoundPreviews", conversionsBoundPreviews)
   , ("roundTripsDoNotProfit", roundTripsDoNotProfit)
-  , ("maxLimitsAreExact", maxLimitsAreExact)
+  , ("maxLimitsHold", maxLimitsHold)
   , ("lockedSharesAreNotRedeemed", lockedSharesAreNotRedeemed)
   , ("viewQuotesEveryPath", viewQuotesEveryPath)
   , ("slippageLimitsRefuseAndMoveNothing", slippageLimitsRefuseAndMoveNothing)

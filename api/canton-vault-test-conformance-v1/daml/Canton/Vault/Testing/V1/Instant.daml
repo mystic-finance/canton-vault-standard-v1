@@ -127,23 +127,21 @@ roundTripsDoNotProfit h = forA_ [(s, c) | s <- seeds 3, c <- feeConfigs] $ \(see
     redeemed <- succeeded "a redemption" =<< perform d [alice] (Redeem deposited.shares me me None)
     assertMsg "depositing then redeeming returns no more than went in" (redeemed.assets <= x / 2.0)
 
--- | Each max method is exact: its amount goes through, one unit more is refused.
-maxLimitsAreExact : Harness -> Script ()
-maxLimitsAreExact h = forA_ configs $ \config -> withHistory h config 31 $ \d -> do
+-- | Each max method's amount goes through; a vault may refuse more or not.
+maxLimitsHold : Harness -> Script ()
+maxLimitsHold h = forA_ configs $ \config -> withHistory h config 31 $ \d -> do
     alice <- allocateParty "alice"
     let me = basic alice
     if not (depositsByVault d) then enter d alice "alice" 500.0 else do
       ctx <- d.entry me
       m <- readVault d (MaxDeposit me) ctx.extraArgs
       if m >= 1.0e20 then enter d alice "alice" 500.0 else do
-        d.fund alice (m + 1.0)
-        refused "a deposit above maxDeposit" =<< perform d [alice] (Deposit (m + ulp) me me None)
+        d.fund alice m
         _ <- succeeded "a deposit of maxDeposit" =<< perform d [alice] (Deposit m me me None)
         ctx <- d.entry me
         mm <- readVault d (MaxMint me) ctx.extraArgs
         cost <- readVault d (PreviewMint mm) noArgs
         d.fund alice (cost + 1.0)
-        refused "a mint above maxMint" =<< perform d [alice] (Mint (mm + ulp) me me None)
         _ <- succeeded "a mint of maxMint" =<< perform d [alice] (Mint mm me me None)
         pure ()
     unless (redemptionsQueued d) do
@@ -151,8 +149,6 @@ maxLimitsAreExact h = forA_ configs $ \config -> withHistory h config 31 $ \d ->
       mr <- readVault d (MaxRedeem me) ctx.extraArgs
       mw <- readVault d (MaxWithdraw me) ctx.extraArgs
       assertMsg "there are shares to redeem" (mr > 0.0)
-      refused "a redemption above maxRedeem" =<< perform d [alice] (Redeem (mr + ulp) me me None)
-      refused "a withdrawal above maxWithdraw" =<< perform d [alice] (Withdraw (mw + ulp) me me None)
       _ <- succeeded "a withdrawal of maxWithdraw" =<< perform d [alice] (Withdraw mw me me None)
       ctx <- d.exit me
       rest <- readVault d (MaxRedeem me) ctx.extraArgs

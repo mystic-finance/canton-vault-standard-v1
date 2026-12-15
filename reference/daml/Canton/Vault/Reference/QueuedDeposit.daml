@@ -168,6 +168,7 @@ template ReferenceQueuedDepositVault
 
     nonconsuming choice ReferenceQueuedDepositVault_Bind : ContractId QueuedDepositRequest
       -- ^ Bind a request's allocations, once made exactly as requested, before the request's `requestedBefore`.
+      -- Every condition is checked, so a governed vault can let any one member call it.
       with
         requestCid : ContractId RequestAllocations
         underlyingAllocation : ContractId V2.Allocation

@@ -16,7 +16,7 @@ APIs and `daml-script`. It knows nothing about any particular implementation.
 | `previewsMatchActions` | Each preview is what its action then does. |
 | `conversionsBoundPreviews` | Previews never beat the fee-free conversions. |
 | `roundTripsDoNotProfit` | Depositing and redeeming, or minting and withdrawing, returns no more than went in. |
-| `maxLimitsAreExact` | Each max method's amount goes through and one unit more is refused. |
+| `maxLimitsHold` | Each max method's amount goes through. A vault may understate its limits, so one unit more isn't checked. |
 | `lockedSharesAreNotRedeemed` | Shares under a lock that hasn't expired count as none in `maxRedeem` and `maxWithdraw`, and no instant exit burns them; a lock without an `expiresAt` counts as unexpired. |
 | `viewQuotesEveryPath` | A wallet quoting from the vault's view and its price's alone, by the formulas `Vault` states, gets every read method's answer, midway through a period and with an accruing rate. |
 | `slippageLimitsRefuseAndMoveNothing` | An action just past its limit fails with `vaultSlippageExceeded` and moves nothing. |
