@@ -22,7 +22,7 @@ import Canton.Api.Vault.V1
 -- which the requester can withdraw it. A vault MUST NOT accept a request's
 -- funding at or after its `requestedBefore`, so no one funds a request knowing
 -- its price. A vault SHOULD settle only allocations created by the
--- underlying's registry.
+-- registry of the instrument each moves.
 --
 -- A vault may fill a request in parts. It MUST NOT fill a part for fewer shares
 -- than that part's share of the requester's minimum, and once the request's

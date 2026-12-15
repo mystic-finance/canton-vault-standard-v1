@@ -1,0 +1,457 @@
+-- | A queued deposit vault whose executor, and in some tests registrar, is a party that acts only on its members' votes.
+module Canton.Vault.Test.DecGoverned where
+
+import DA.Assert ((===))
+import DA.Action (foldlA)
+import DA.Foldable (forA_)
+import DA.List (head)
+import DA.Optional (fromSomeNote)
+import DA.Time (RelTime, addRelTime, hours)
+import Daml.Script
+
+import Canton.Api.Vault.V1
+import Canton.Vault.Reference.QueuedDeposit qualified as Q
+import Canton.Vault.Reference.Queue qualified as Q
+import Canton.Vault.Reference.V1 (PeriodFlow(..), PriceEvidence(..), Pricing(..), ReferencePrice(..))
+import Canton.Vault.Test.CrossAdminSettlement (setupTokenRegistry, tokenArgs, lockedTokens)
+import Canton.Vault.Test.Prices (firstPrice)
+import Canton.Vault.Test.FillRule (FillRule(..), fillThroughRule)
+import Canton.Vault.Test.QueueSupport (failsWith, generousLimits)
+import Canton.Vault.Test.QueuedDeposit
+
+import Splice.Api.Token.AllocationV2 qualified as V2
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.Api.Token.MetadataV1 (ExtraArgs)
+import Splice.TokenStandard.Utils (basicAccount)
+import Splice.Testing.Tokens.TestTokenV2.Allocation (TokenAllocationV2)
+import Splice.Testing.Tokens.TestTokenV2.Holding (Token(..))
+
+-- | One request's allocations, made as requested, for the executors to bind.
+data Binding = Binding with
+    requestCid : ContractId Q.RequestAllocations
+    underlyingAllocation : ContractId V2.Allocation
+    shareAllocation : ContractId V2.Allocation
+  deriving (Eq, Show, Serializable)
+
+-- | A fill made in the same vote as the roll, at the price the roll opens.
+data Filling = Filling with
+    requestCids : [ContractId Q.QueuedDepositRequest]
+    batch : Text
+    feeBps : Optional Int
+    underlyingExtraArgs : ExtraArgs
+    shareExtraArgs : ExtraArgs
+  deriving (Eq, Show, Serializable)
+
+-- | What the members may vote the party into doing.
+data DecAction
+  = Bind with
+      vaultCid : ContractId Q.ReferenceQueuedDepositVault
+      binds : [Binding]
+  | Fill with
+      vaultCid : ContractId Q.ReferenceQueuedDepositVault
+      priceCid : ContractId VaultPrice
+      requestCids : [ContractId Q.QueuedDepositRequest]
+      priceCids : [ContractId Q.PeriodPrice]
+      batch : Text
+      feeBps : Optional Int
+      underlyingExtraArgs : ExtraArgs
+      shareExtraArgs : ExtraArgs
+  | AdoptFillRule with
+      vaultRegistrar : Party
+      vaultId : Text
+      feeBps : Optional Int
+  | AdoptMemberRule with
+      vaultRegistrar : Party
+      vaultId : Text
+  | Roll with
+      vaultCid : ContractId Q.ReferenceQueuedDepositVault
+      endingCid : ContractId ReferencePrice
+      flowCids : [ContractId PeriodFlow]
+      evidence : PriceEvidence
+      validUntil : Time
+      thenFill : Optional Filling
+  deriving (Eq, Show, Serializable)
+
+-- | The party's governance: who votes and how many votes carry.
+template DecRules
+  with
+    dec : Party
+    members : [Party]
+    threshold : Int
+  where
+    signatory dec
+    observer members
+
+    nonconsuming choice DecRules_Propose : ContractId DecProposal
+      with
+        proposer : Party
+        action : DecAction
+      controller proposer
+      do
+        assertMsg "a member" (proposer `elem` members)
+        create DecProposal with dec; members; threshold; action; votes = [proposer]
+
+-- | An action awaiting the members' votes.
+template DecProposal
+  with
+    dec : Party
+    members : [Party]
+    threshold : Int
+    action : DecAction
+    votes : [Party]
+  where
+    signatory dec
+    observer members
+
+    choice DecProposal_Vote : ContractId DecProposal
+      with
+        voter : Party
+      controller voter
+      do
+        assertMsg "a member" (voter `elem` members)
+        assertMsg "one vote each" (voter `notElem` votes)
+        create this with votes = voter :: votes
+
+    choice DecProposal_Execute : ()
+      with
+        caller : Party
+      controller caller
+      do
+        assertMsg "a member" (caller `elem` members)
+        assertMsg "enough votes" (length votes >= threshold)
+        case action of
+          Bind {vaultCid, binds} -> forA_ binds $ \b ->
+            exercise vaultCid Q.ReferenceQueuedDepositVault_Bind with
+              requestCid = b.requestCid; underlyingAllocation = b.underlyingAllocation; shareAllocation = b.shareAllocation
+          Fill {..} -> exercise vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
+            priceCid; requestCids; priceCids; batch; feeBps; underlyingExtraArgs; shareExtraArgs
+          AdoptFillRule {..} -> () <$ create FillRule with executors = [dec]; vaultRegistrar; vaultId; feeBps
+          AdoptMemberRule {..} -> () <$ create MemberRule with dec; members; vaultRegistrar; vaultId
+          Roll {..} -> do
+            closed <- exercise vaultCid Q.ReferenceQueuedDepositVault_ClosePeriod with priceCid = endingCid
+            next <- exercise closed Q.ClosedQueuedPeriod_Open with flowCids; evidence; validUntil
+            forA_ thenFill $ \f -> exercise vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
+              priceCid = toInterfaceContractId next; batch = f.batch; requestCids = f.requestCids; priceCids = []
+              feeBps = f.feeBps; underlyingExtraArgs = f.underlyingExtraArgs; shareExtraArgs = f.shareExtraArgs
+
+-- | The party's standing consent to any one member binding its vault's requests, or expiring those left unbound.
+template MemberRule
+  with
+    dec : Party
+    members : [Party]
+    vaultRegistrar : Party
+    vaultId : Text
+  where
+    signatory dec
+    observer members
+
+    nonconsuming choice MemberRule_Bind : ()
+      with
+        caller : Party
+        vaultCid : ContractId Q.ReferenceQueuedDepositVault
+        binds : [Binding]
+      controller caller
+      do
+        assertMsg "a member" (caller `elem` members)
+        vault <- fetch vaultCid
+        assertMsg "the rule's vault" (vault.vaultRegistrar == vaultRegistrar && vault.vaultId == vaultId)
+        forA_ binds $ \b -> exercise vaultCid Q.ReferenceQueuedDepositVault_Bind with
+          requestCid = b.requestCid; underlyingAllocation = b.underlyingAllocation; shareAllocation = b.shareAllocation
+
+    nonconsuming choice MemberRule_Expire : ()
+      with
+        caller : Party
+        requestCid : ContractId Q.RequestAllocations
+      controller caller
+      do
+        assertMsg "a member" (caller `elem` members)
+        r <- fetch requestCid
+        assertMsg "the rule's vault" (r.vaultRegistrar == vaultRegistrar && r.vaultId == vaultId)
+        exercise requestCid Q.RequestAllocations_Expire
+
+-- | The vault's executor run as a party with three members, two of whom carry a vote.
+data Gov = Gov with
+    rulesCid : ContractId DecRules
+    m1 : Party
+    m2 : Party
+    m3 : Party
+
+governance : Env -> Script Gov
+governance env = do
+  m1 <- allocateParty "m1"
+  m2 <- allocateParty "m2"
+  m3 <- allocateParty "m3"
+  rulesCid <- submit env.venue (createCmd DecRules with dec = env.venue; members = [m1, m2, m3]; threshold = 2)
+  pure Gov with rulesCid; m1; m2; m3
+
+-- | One governance round: the first voter proposes, the rest vote, and the first executes with what it is shown.
+governed : Gov -> [Party] -> DecAction -> [Disclosure] -> Script (Either SubmitError ())
+governed gov voters action shown = case voters of
+  [] -> abort "no voters"
+  proposer :: others -> do
+    cid <- submit proposer (exerciseCmd gov.rulesCid DecRules_Propose with proposer; action)
+    voted <- foldlA (\c v -> submit v (exerciseCmd c DecProposal_Vote with voter = v)) cid others
+    trySubmit (actAs proposer <> discloseMany shown) (exerciseCmd voted DecProposal_Execute with caller = proposer)
+
+-- | A request made and allocated as requested, waiting for the executors to bind it.
+unbound : Env -> Party -> Text -> Decimal -> Script (Binding, [Disclosure])
+unbound env party label assets = do
+  Right _ <- requestTerms env party label assets party None
+  (cid, r) <- published env party label
+  escrowed <- escrowAsRequested env r
+  receiving <- authorizationAsRequested env r
+  Some rd <- queryDisclosure env.registrar cid
+  Some ud <- queryDisclosure env.usd.admin (coerceContractId escrowed : ContractId TokenAllocationV2)
+  Some sd <- queryDisclosure env.registrar (coerceContractId receiving : ContractId TokenAllocationV2)
+  pure ((Binding with requestCid = cid; underlyingAllocation = escrowed; shareAllocation = receiving), [rd, ud, sd])
+
+bindRound : Env -> Gov -> [Party] -> [(Binding, [Disclosure])] -> Script (Either SubmitError ())
+bindRound env gov voters pending = do
+  vd <- vaultDisclosure env
+  governed gov voters (Bind with vaultCid = env.vaultCid; binds = map fst pending)
+    ([vd, env.usd.disclosure, env.shares.disclosure] <> concatMap snd pending)
+
+-- | Everything a member needs shown to fill the requests.
+fillShown : Env -> [Req] -> Script [Disclosure]
+fillShown env requests = do
+  vd <- vaultDisclosure env
+  pd <- priceDisclosure env
+  prices <- pricesOf env
+  struck <- forA prices $ \cid -> optional (abort "period price") pure =<< queryDisclosure env.registrar cid
+  held <- forA requests $ \r -> do
+    Some rd <- queryDisclosure env.registrar r.requestCid
+    Some q <- queryContractId env.registrar r.requestCid
+    Some ad <- queryDisclosure env.registrar q.anchor
+    Some ud <- queryDisclosure env.usd.admin (coerceContractId r.underlyingAllocation : ContractId TokenAllocationV2)
+    Some sd <- queryDisclosure env.registrar (coerceContractId r.shareAllocation : ContractId TokenAllocationV2)
+    pure [rd, ad, ud, sd]
+  locked <- lockedTokens env.usd (map (.underlyingAllocation) requests)
+  pure ([vd, pd, env.usd.disclosure, env.shares.disclosure] <> struck <> concat held <> locked)
+
+fillRound : Env -> Gov -> [Party] -> [Req] -> Script (Either SubmitError ())
+fillRound env gov voters requests = do
+  ready <- readyToFill env requests
+  shown <- fillShown ready requests
+  prices <- pricesOf ready
+  batch <- batchFor ready requests
+  governed gov voters (Fill with
+    vaultCid = ready.vaultCid; priceCid = toInterfaceContractId ready.priceCid
+    requestCids = map (.requestCid) requests; priceCids = prices; batch; feeBps = ready.fillFeeBps
+    underlyingExtraArgs = tokenArgs ready.usd; shareExtraArgs = tokenArgs ready.shares) shown
+
+recorded : Env -> Party -> [Text] -> Script [Req]
+recorded env party labels = forA labels (requestOf env party)
+
+-- | A request takes two rounds, one to bind it and one to fill it, and the party never submits.
+aRequestFillsOnTwoRounds : Script ()
+aRequestFillsOnTwoRounds = script do
+  env <- setup
+  gov <- governance env
+  r1 <- unbound env env.alice "r1" 100.0
+  Right () <- bindRound env gov [gov.m1, gov.m2] [r1]
+  reqs <- recorded env env.alice ["r1"]
+  Right () <- fillRound env gov [gov.m1, gov.m2] reqs
+  tokens env (sharesId env) env.alice >>= (=== 100.0)
+
+-- | One round binds every request of a period, and one fills them, however many there are.
+aPeriodTakesTwoRounds : Script ()
+aPeriodTakesTwoRounds = script do
+  env <- setup
+  gov <- governance env
+  pending <- forA [("r1", 100.0), ("r2", 50.0), ("r3", 25.0)] $ \(l, a) -> unbound env env.alice l a
+  Right () <- bindRound env gov [gov.m3, gov.m1] pending
+  reqs <- recorded env env.alice ["r1", "r2", "r3"]
+  Right () <- fillRound env gov [gov.m3, gov.m1] reqs
+  tokens env (sharesId env) env.alice >>= (=== 175.0)
+
+-- | A proposal short of the threshold does nothing.
+oneVoteDoesNothing : Script ()
+oneVoteDoesNothing = script do
+  env <- setup
+  gov <- governance env
+  r1 <- unbound env env.alice "r1" 100.0
+  failsWith "enough votes" =<< bindRound env gov [gov.m1] [r1]
+
+-- | A bind voted through after the request's `requestedBefore` fails, so the vote has to land within it.
+aLateBindFails : Script ()
+aLateBindFails = script do
+  env <- setup
+  gov <- governance env
+  r1@(b, _) <- unbound env env.alice "r1" 100.0
+  Some q <- queryContractId env.registrar b.requestCid
+  setTime q.fundBy
+  failsWith "allocations are bound before the request's requestedBefore" =<< bindRound env gov [gov.m1, gov.m2] [r1]
+
+-- | Voting the fill rule in once leaves one round a period, the bind, and anyone fills.
+aFillRuleLeavesOneRoundAPeriod : Script ()
+aFillRuleLeavesOneRoundAPeriod = script do
+  env <- setup
+  gov <- governance env
+  keeper <- allocateParty "keeper"
+  Right () <- governed gov [gov.m1, gov.m2]
+    (AdoptFillRule with vaultRegistrar = env.registrar; vaultId = env.vaultId; feeBps = env.fillFeeBps) []
+  [(ruleCid, _)] <- query @FillRule env.venue
+  r1 <- unbound env env.alice "r1" 100.0
+  Right () <- bindRound env gov [gov.m1, gov.m2] [r1]
+  reqs <- recorded env env.alice ["r1"]
+  ready <- readyToFill env reqs
+  Right () <- fillThroughRule ready keeper ruleCid reqs
+  tokens env (sharesId env) env.alice >>= (=== 100.0)
+
+-- | The vault with one party as both its registrar and its executor.
+registrarExecutes : Script Env
+registrarExecutes = do
+  usd <- setupTokenRegistry "usdAdmin"
+  shares <- setupTokenRegistry "registrar"
+  let registrar = shares.admin
+  custodian <- allocateParty "custodian"
+  alice <- allocateParty "alice"
+  now <- getTime
+  let vaultId = "queued-1"
+  vaultCid <- submit (actAs [registrar, custodian]) do
+    createCmd Q.ReferenceQueuedDepositVault with
+      vaultId; vaultRegistrar = registrar; custodian = basicAccount custodian
+      underlyingInstrument = V2.InstrumentId with admin = usd.admin; id = "USD"
+      shareInstrument = V2.InstrumentId with admin = registrar; id = vaultId
+      depositFeeBps = 0; redeemFeeBps = 0; executors = [registrar]; settlementDeadlineWindow = window
+      paused = False; minRequest = None; terms = openTerms
+      underlyingTransferFactory = toInterfaceContractId usd.rulesCid
+      underlyingFactories = factoriesOf usd; shareFactories = factoriesOf shares
+      pricing = PoolPricing; priceLimits = generousLimits
+  priceCid <- submit (actAs [registrar, custodian]) do
+    createCmd (firstPrice vaultId registrar custodian [registrar] 0.0 0.0 None now (addRelTime now (hours 1)))
+  pure Env with
+    usd; shares; registrar; custodian; venue = registrar; alice; vaultCid; priceCid; vaultId; fillFeeBps = None
+
+-- | A roll voted through: the period closes and the next opens priced from the custodian's USD, filling the requests if any.
+rollRound : Env -> Gov -> [Party] -> [Req] -> Script (Either SubmitError ())
+rollRound = rollFor (hours 1)
+
+rollFor : RelTime -> Env -> Gov -> [Party] -> [Req] -> Script (Either SubmitError ())
+rollFor period env gov voters requests = do
+  now <- current env
+  flows <- query @PeriodFlow env.registrar
+  pool <- query @Token env.custodian
+  let flowCids = [cid | (cid, flow) <- flows, flow.vaultId == env.vaultId]
+      poolCids = [cid | (cid, tk) <- pool, tk.holding.instrumentId == usdId env, tk.holding.account.owner == Some env.custodian]
+  flowShown <- forA flowCids $ \cid -> fromSomeNote "flow" <$> queryDisclosure env.registrar cid
+  poolShown <- forA poolCids $ \cid -> fromSomeNote "pool" <$> queryDisclosure env.custodian cid
+  fillShown' <- if null requests then pure [] else fillShown now requests
+  batch <- batchFor now requests
+  t <- getTime
+  vd <- vaultDisclosure now
+  pd <- priceDisclosure now
+  governed gov voters (Roll with
+    vaultCid = now.vaultCid; endingCid = now.priceCid; flowCids
+    evidence = PoolHoldings (map toInterfaceContractId poolCids)
+    validUntil = addRelTime t period
+    thenFill = if null requests then None else Some Filling with
+      requestCids = map (.requestCid) requests; batch; feeBps = now.fillFeeBps
+      underlyingExtraArgs = tokenArgs now.usd; shareExtraArgs = tokenArgs now.shares)
+    ([vd, pd, now.usd.disclosure, now.shares.disclosure] <> flowShown <> poolShown <> fillShown')
+
+-- | The time a request's period-close price can be struck: its `requestedBefore`.
+untilPriced : Env -> Req -> Script ()
+untilPriced env r = do
+  Some q <- queryContractId env.registrar r.requestCid
+  setTime q.requestedBefore
+
+-- | With the registrar governed too, a period still takes two rounds: the bind before `requestedBefore`, then the roll and fill together.
+aGovernedRegistrarsPeriodTakesTwoRounds : Script ()
+aGovernedRegistrarsPeriodTakesTwoRounds = script do
+  env <- registrarExecutes
+  gov <- governance env
+  pending <- forA [("r1", 100.0), ("r2", 50.0)] $ \(l, a) -> unbound env env.alice l a
+  Right () <- bindRound env gov [gov.m1, gov.m2] pending
+  reqs <- recorded env env.alice ["r1", "r2"]
+  untilPriced env (head reqs)
+  Right () <- rollRound env gov [gov.m2, gov.m3] reqs
+  tokens env (sharesId env) env.alice >>= (=== 150.0)
+
+-- | A period with no requests still takes a round, since its price runs out.
+anIdlePeriodStillTakesARound : Script ()
+anIdlePeriodStillTakesARound = script do
+  env <- registrarExecutes
+  gov <- governance env
+  Some p <- queryContractId env.registrar env.priceCid
+  setTime p.validUntil
+  Right () <- rollRound env gov [gov.m1, gov.m2] []
+  now <- current env
+  Some next <- queryContractId env.registrar now.priceCid
+  next.epoch === p.epoch + 1
+
+-- | Until the roll is voted through, the executors can't fill, even with the bind done.
+noFillBeforeTheRoll : Script ()
+noFillBeforeTheRoll = script do
+  env <- registrarExecutes
+  gov <- governance env
+  r1 <- unbound env env.alice "r1" 100.0
+  Right () <- bindRound env gov [gov.m1, gov.m2] [r1]
+  reqs <- recorded env env.alice ["r1"]
+  untilPriced env (head reqs)
+  now <- current env
+  shown <- fillShown now reqs
+  batch <- batchFor now reqs
+  failsWith "rate period is still open" =<< governed gov [gov.m1, gov.m2] (Fill with
+    vaultCid = now.vaultCid; priceCid = toInterfaceContractId now.priceCid
+    requestCids = map (.requestCid) reqs; priceCids = []; batch; feeBps = now.fillFeeBps
+    underlyingExtraArgs = tokenArgs now.usd; shareExtraArgs = tokenArgs now.shares) shown
+
+-- | The one vote that lets any member bind and expire alone.
+memberRuleFor : Env -> Gov -> Script (ContractId MemberRule)
+memberRuleFor env gov = do
+  Right () <- governed gov [gov.m1, gov.m2] (AdoptMemberRule with vaultRegistrar = env.registrar; vaultId = env.vaultId) []
+  [(ruleCid, _)] <- query @MemberRule env.venue
+  pure ruleCid
+
+memberBind : Env -> ContractId MemberRule -> Party -> [(Binding, [Disclosure])] -> Script (Either SubmitError ())
+memberBind env ruleCid member pending = do
+  vd <- vaultDisclosure env
+  Some rule <- queryDisclosure env.venue ruleCid
+  trySubmit (actAs member <> discloseMany ([rule, vd, env.usd.disclosure, env.shares.disclosure] <> concatMap snd pending)) do
+    exerciseCmd ruleCid MemberRule_Bind with caller = member; vaultCid = env.vaultCid; binds = map fst pending
+
+memberExpire : Env -> ContractId MemberRule -> Party -> ContractId Q.RequestAllocations -> Script (Either SubmitError ())
+memberExpire env ruleCid member requestCid = do
+  Some rd <- queryDisclosure env.registrar requestCid
+  Some r <- queryContractId env.registrar requestCid
+  Some ad <- queryDisclosure env.registrar r.anchor
+  Some rule <- queryDisclosure env.venue ruleCid
+  trySubmit (actAs member <> discloseMany [rule, rd, ad]) do
+    exerciseCmd ruleCid MemberRule_Expire with caller = member; requestCid
+
+-- | Once the rule is voted in, one member binds a period's requests alone, leaving the fill as the period's one round.
+aMemberBindsAlone : Script ()
+aMemberBindsAlone = script do
+  env <- setup
+  gov <- governance env
+  ruleCid <- memberRuleFor env gov
+  pending <- forA [("r1", 100.0), ("r2", 50.0)] $ \(l, a) -> unbound env env.alice l a
+  Right () <- memberBind env ruleCid gov.m3 pending
+  reqs <- recorded env env.alice ["r1", "r2"]
+  Right () <- fillRound env gov [gov.m1, gov.m2] reqs
+  tokens env (sharesId env) env.alice >>= (=== 150.0)
+
+-- | Only a member binds through the rule.
+aNonMemberCannotBind : Script ()
+aNonMemberCannotBind = script do
+  env <- setup
+  gov <- governance env
+  keeper <- allocateParty "keeper"
+  ruleCid <- memberRuleFor env gov
+  r1 <- unbound env env.alice "r1" 100.0
+  failsWith "a member" =<< memberBind env ruleCid keeper [r1]
+
+-- | A member alone expires a request left unbound, but only once its `requestedBefore` has passed.
+aMemberExpiresALateRequest : Script ()
+aMemberExpiresALateRequest = script do
+  env <- registrarExecutes
+  gov <- governance env
+  ruleCid <- memberRuleFor env gov
+  Right _ <- requestTerms env env.alice "r1" 100.0 env.alice None
+  (cid, r) <- published env env.alice "r1"
+  failsWith "the request's requestedBefore has passed" =<< memberExpire env ruleCid gov.m1 cid
+  setTime r.fundBy
+  Right () <- memberExpire env ruleCid gov.m1 cid
+  left <- queryContractId env.registrar cid
+  left === None

@@ -126,6 +126,7 @@ template RequestAllocations
 
     choice RequestAllocations_Expire : ()
       -- ^ Drop a request whose allocations were not bound before its `requestedBefore`.
+      -- Only after `requestedBefore`, so a governed vault can let any one member call it.
       controller vaultRegistrar
       do
         over <- isLedgerTimeGE fundBy

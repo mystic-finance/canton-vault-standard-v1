@@ -1,0 +1,141 @@
+-- | The governed vault on a Canton network, its party hosted on the members' three participants with two confirming.
+module Canton.Vault.Test.DecNetwork where
+
+import DA.Assert ((===))
+import DA.List (head)
+import DA.Time (RelTime, addRelTime, hours, seconds)
+import Daml.Script
+
+import Canton.Vault.Reference.QueuedDeposit qualified as Q
+import Canton.Vault.Reference.Queue qualified as Q
+import Canton.Vault.Reference.V1 (Pricing(..), ReferencePrice)
+import Canton.Vault.Test.CrossAdminSettlement (Registry(..))
+import Canton.Vault.Test.DecGoverned
+import Canton.Vault.Test.Prices (firstPrice)
+import Canton.Vault.Test.QueueSupport (generousLimits)
+import Canton.Vault.Test.QueuedDeposit
+
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.TokenStandard.Utils (basicAccount)
+import Splice.Testing.Tokens.TestTokenV2 (TokenRules(..))
+
+-- | What onboarding leaves on the network, passed between the scripts.
+data Net = Net with
+    dec : Party
+    custodian : Party
+    usdAdmin : Party
+    alice : Party
+    m1 : Party
+    m2 : Party
+    m3 : Party
+    usdRules : ContractId TokenRules
+    shareRules : ContractId TokenRules
+    vaultCid : ContractId Q.ReferenceQueuedDepositVault
+    priceCid : ContractId ReferencePrice
+    rulesCid : ContractId DecRules
+  deriving (Eq, Show, Serializable)
+
+-- | Run while the party may still submit on p1: its registry, the vault and its first price, and its governance.
+onboard : Party -> Script Net
+onboard dec = do
+  custodian <- allocatePartyOn "custodian" (ParticipantName "p1")
+  usdAdmin <- allocatePartyOn "usdAdmin" (ParticipantName "p4")
+  alice <- allocatePartyOn "alice" (ParticipantName "p4")
+  m1 <- allocatePartyOn "m1" (ParticipantName "p1")
+  m2 <- allocatePartyOn "m2" (ParticipantName "p2")
+  m3 <- allocatePartyOn "m3" (ParticipantName "p3")
+  usdRules <- submit usdAdmin (createCmd TokenRules with admin = usdAdmin)
+  shareRules <- submit dec (createCmd TokenRules with admin = dec)
+  now <- getTime
+  let vaultId = "queued-1"
+  vaultCid <- submit (actAs [dec, custodian]) do
+    createCmd Q.ReferenceQueuedDepositVault with
+      vaultId; vaultRegistrar = dec; custodian = basicAccount custodian
+      underlyingInstrument = V2.InstrumentId with admin = usdAdmin; id = "USD"
+      shareInstrument = V2.InstrumentId with admin = dec; id = vaultId
+      depositFeeBps = 0; redeemFeeBps = 0; executors = [dec]; settlementDeadlineWindow = window
+      paused = False; minRequest = None; terms = openTerms
+      underlyingTransferFactory = toInterfaceContractId usdRules
+      underlyingFactories = Q.Factories with
+        allocationFactory = toInterfaceContractId usdRules; settlementFactory = toInterfaceContractId usdRules
+      shareFactories = Q.Factories with
+        allocationFactory = toInterfaceContractId shareRules; settlementFactory = toInterfaceContractId shareRules
+      pricing = PoolPricing; priceLimits = generousLimits
+  priceCid <- submit (actAs [dec, custodian]) do
+    createCmd (firstPrice vaultId dec custodian [dec] 0.0 0.0 None now (addRelTime now (hours 1)))
+  rulesCid <- submit dec (createCmd DecRules with dec; members = [m1, m2, m3]; threshold = 2)
+  pure Net with
+    dec; custodian; usdAdmin; alice; m1; m2; m3; usdRules; shareRules; vaultCid; priceCid; rulesCid
+
+registryOf : Party -> ContractId TokenRules -> Script Registry
+registryOf admin rulesCid = do
+  Some disclosure <- queryDisclosure admin rulesCid
+  pure Registry with admin; rulesCid; disclosure
+
+envOf : Net -> Script (Env, Gov)
+envOf net = do
+  usd <- registryOf net.usdAdmin net.usdRules
+  shares <- registryOf net.dec net.shareRules
+  now <- current Env with
+    usd; shares; registrar = net.dec; custodian = net.custodian; venue = net.dec; alice = net.alice
+    vaultCid = net.vaultCid; priceCid = net.priceCid; vaultId = "queued-1"; fillFeeBps = None
+  pure (now, Gov with rulesCid = net.rulesCid; m1 = net.m1; m2 = net.m2; m3 = net.m3)
+
+-- | Waits on the ledger's clock until the request's period-close price can be struck.
+waitUntilPriced : Env -> Req -> Script ()
+waitUntilPriced env r = do
+  Some q <- queryContractId env.registrar r.requestCid
+  waitUntil q.requestedBefore
+
+waitUntil : Time -> Script ()
+waitUntil at = do
+  t <- getTime
+  if t >= at then pure () else sleep (seconds 1) >> waitUntil at
+
+-- | A period through the members' votes: a roll to a short period, the bind, then the roll that fills.
+aPeriodOnTheNetwork : (Net, RelTime) -> Script ()
+aPeriodOnTheNetwork (net, period) = do
+  (env, gov) <- envOf net
+  Right () <- rollFor period env gov [gov.m1, gov.m2] []
+  env <- current env
+  pending <- forA [("r1", 100.0), ("r2", 50.0)] $ \(l, a) -> unbound env env.alice l a
+  Right () <- bindRound env gov [gov.m1, gov.m2] pending
+  reqs <- recorded env env.alice ["r1", "r2"]
+  waitUntilPriced env (head reqs)
+  Right () <- rollFor (hours 1) env gov [gov.m2, gov.m3] reqs
+  tokens env (sharesId env) env.alice >>= (=== 150.0)
+
+-- | No participant may submit as the party once onboarding is over.
+noOneSubmitsAsTheParty : Net -> Script Text
+noOneSubmitsAsTheParty net = do
+  result <- trySubmit (actAs net.dec) (createCmd TokenRules with admin = net.dec)
+  case result of
+    Right _ -> abort "a participant submitted as the party"
+    Left e -> pure (show e)
+
+-- | One bind round, to see whether the hosting participants can confirm it.
+aBindRound : (Net, Text) -> Script Text
+aBindRound (net, label) = do
+  (env, gov) <- envOf net
+  pending <- forA [(label, 10.0)] $ \(l, a) -> unbound env env.alice l a
+  result <- bindRound env gov [gov.m1, gov.m2] pending
+  pure (either show (const "ok") result)
+
+-- | With the member rule voted in, one member binds alone, another expires a request left unbound, and the roll fills.
+aMemberBindsOnTheNetwork : (Net, RelTime) -> Script ()
+aMemberBindsOnTheNetwork (net, period) = do
+  (env, gov) <- envOf net
+  before <- tokens env (sharesId env) env.alice
+  ruleCid <- memberRuleFor env gov
+  Right () <- rollFor period env gov [gov.m1, gov.m2] []
+  env <- current env
+  pending <- forA [("r3", 30.0), ("r4", 20.0)] $ \(l, a) -> unbound env env.alice l a
+  Right _ <- requestTerms env env.alice "late" 5.0 env.alice None
+  (lateCid, _) <- published env env.alice "late"
+  Right () <- memberBind env ruleCid gov.m3 pending
+  reqs <- recorded env env.alice ["r3", "r4"]
+  waitUntilPriced env (head reqs)
+  Right () <- memberExpire env ruleCid gov.m2 lateCid
+  Right () <- rollFor (hours 1) env gov [gov.m1, gov.m3] reqs
+  after <- tokens env (sharesId env) env.alice
+  after - before === 50.0

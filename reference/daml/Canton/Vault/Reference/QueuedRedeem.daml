@@ -215,6 +215,7 @@ template ReferenceQueuedRedeemVault
 
     nonconsuming choice ReferenceQueuedRedeemVault_Bind : ContractId QueuedRedeemRequest
       -- ^ Bind a request's allocations, once made exactly as requested, before the request's `requestedBefore`.
+      -- Every condition is checked, so a governed vault can let any one member call it.
       with
         requestCid : ContractId RequestAllocations
         shareAllocation : ContractId V2.Allocation
