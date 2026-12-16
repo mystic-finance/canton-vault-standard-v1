@@ -24,7 +24,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.dpm/cache
-          key: dpm-${{ runner.os }}-${{ env.SDK_VERSION }}
+          key: dpm-${{ runner.os }}-${{ env.SDK_VERSION }}-v2
 
       - name: Install dpm
         run: |
