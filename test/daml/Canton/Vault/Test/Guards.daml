@@ -58,7 +58,7 @@ rollRejectsFlowsFromAnotherVault = script do
       paused = False
       underlyingTransferFactory = f.registryCid
       pricing = PoolPricing
-      priceLimits = wideLimits
+      priceLimits = wideLimits; accrualTolerance = hours 1
 
   siblingPrice <- submit (actAs [f.registrar, f.custodian]) do
     createCmd (firstPrice "reference-2" f.registrar f.custodian [] 0.0 0.0 None now (addRelTime now (hours 1)))
@@ -787,7 +787,7 @@ mergeRefusesAnotherVaultsFlow = script do
       paused = False
       underlyingTransferFactory = f.registryCid
       pricing = PoolPricing
-      priceLimits = wideLimits
+      priceLimits = wideLimits; accrualTolerance = hours 1
   siblingPrice <- submit (actAs [f.registrar, f.custodian]) do
     createCmd (firstPrice "reference-2" f.registrar f.custodian [] 0.0 0.0 None now (addRelTime now (hours 1)))
   _ <- deposit f f.priceCid f.alice 100.0

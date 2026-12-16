@@ -57,6 +57,8 @@ template ReferenceQueuedRedeemVault
       -- ^ The share registry's factories, the only ones fulfilment uses for it.
     priceLimits : PriceLimits
       -- ^ How far a roll may move the price on the registrar's word alone.
+    accrualTolerance : RelTime
+      -- ^ How long after the time an instant action names it may still be priced at it.
     fillOrder : Text
       -- ^ How the allotments share a shortfall among periods, as the async view states it.
   where
@@ -129,6 +131,10 @@ template ReferenceQueuedRedeemVault
         expired <- isLedgerTimeGE r.expiresAt
         require "the rest is reclaimed only after the request's deadline" expired
         heldHoldingCids <- getContractIds shareHoldingsKey arg.extraArgs.context
+        labelBookCid <- getContractIds labelBookKey arg.extraArgs.context >>= \case
+          [cid] -> pure cid
+          _ -> fail "a reclaim names the vault's label book"
+        _ <- updateLabels vaultId vaultRegistrar labelBookCid [(r.owner, r.label)] []
         archive requestCid
         archive r.anchor
         -- The rest goes back to the account the escrow came from.
@@ -213,15 +219,17 @@ template ReferenceQueuedRedeemVault
           feeCapBps = redeemFeeBps
         pure Vault_RequestRedeemResult with requestId = queuedRequestId; meta = emptyMetadata
 
-    nonconsuming choice ReferenceQueuedRedeemVault_Bind : ContractId QueuedRedeemRequest
-      -- ^ Bind a request's allocations, once made exactly as requested, before the request's `requestedBefore`.
-      -- Every condition is checked, so a governed vault can let any one member call it.
+    nonconsuming choice ReferenceQueuedRedeemVault_Bind : (ContractId QueuedRedeemRequest, ContractId LabelBook)
+      -- ^ Bind a request's allocations, made exactly as requested, before its `requestedBefore` and under a label none
+      -- of the requester's open requests has. Every condition is checked, so any one member of a governed vault can call it.
       with
         requestCid : ContractId RequestAllocations
         shareAllocation : ContractId V2.Allocation
           -- ^ The owner's escrowed shares.
         underlyingAllocation : ContractId V2.Allocation
           -- ^ The receiver's authorization to be paid.
+        labelBookCid : ContractId LabelBook
+          -- ^ The vault's label book.
       controller executors
       do
         r <- fetch requestCid
@@ -234,10 +242,11 @@ template ReferenceQueuedRedeemVault
         requireRequested "receipt authorization" underlyingInstrument.admin r.settlement r.authorization underlyingAllocation
         archive requestCid
         let expiresAt = fromOptional r.fundBy r.escrow.settlementDeadline
+        bookCid <- takeLabel vaultId vaultRegistrar labelBookCid r.requester r.label expiresAt
         report vaultRegistrar vaultId [Report with
           owner = r.escrow.authorizer; receiver = r.authorization.authorizer; actors = executors; meta = emptyMetadata
           event = RedeemRequested with request = RequestRef queuedRequestId r.label; shares = r.amount; deadline = expiresAt]
-        create QueuedRedeemRequest with
+        requestCid <- create QueuedRedeemRequest with
           vaultId; vaultRegistrar; executors
           owner = r.requester
           receiver = r.receiver
@@ -252,8 +261,9 @@ template ReferenceQueuedRedeemVault
           minAssetsOut = r.minOut
           filledIn = None
           feeCapBps = r.feeCapBps
+        pure (requestCid, bookCid)
 
-    nonconsuming choice ReferenceQueuedRedeemVault_Fulfil : ()
+    nonconsuming choice ReferenceQueuedRedeemVault_Fulfil : ContractId LabelBook
       -- ^ Fill requests together, each at its struck price or the current if less; a held rest at the current.
       with
         priceCid : ContractId VaultPrice
@@ -274,6 +284,8 @@ template ReferenceQueuedRedeemVault
           -- ^ The underlying registry's context for allocating and settling.
         shareExtraArgs : ExtraArgs
           -- ^ The share registry's context for allocating and settling.
+        labelBookCid : ContractId LabelBook
+          -- ^ The vault's label book.
       controller executors
       do
         current <- priceOf (instantOf' this) priceCid
@@ -403,6 +415,8 @@ template ReferenceQueuedRedeemVault
               assets = f.assets; shares = f.filled; fee = f.fee; fromRequest = Some (requestRef f.request); batch = Some batch
               priceShares = f.priceShares; priceAssets = f.priceAssets)
           | f <- fills ]
+        updateLabels vaultId vaultRegistrar labelBookCid
+          [(f.request.owner, f.request.label) | f <- fills, not (partial f)] [(f.request.owner, f.request.label) | f <- fills, partial f]
 
     nonconsuming choice ReferenceQueuedRedeemVault_Cancel : ()
       -- ^ The owner cancels their request before its `requestedBefore`, before its price can be struck.
@@ -422,7 +436,7 @@ template ReferenceQueuedRedeemVault
         archive request.anchor
         report vaultRegistrar vaultId [reportOf request [actor] (closed request CR_Cancelled)]
 
-    nonconsuming choice ReferenceQueuedRedeemVault_Reject : ()
+    nonconsuming choice ReferenceQueuedRedeemVault_Reject : ContractId LabelBook
       -- ^ End requests that cannot settle, returning each escrow and recording why. A request that
       -- fails fails its whole batch, so executors dry-run a batch, settle the rest and reject it.
       with
@@ -431,6 +445,8 @@ template ReferenceQueuedRedeemVault
           -- ^ Why the requests cannot settle, kept on each rejection record.
         shareExtraArgs : ExtraArgs
           -- ^ The share registry's context for cancelling the escrows.
+        labelBookCid : ContractId LabelBook
+          -- ^ The vault's label book.
       controller executors
       do
         reports <- forA requestCids $ \cid -> do
@@ -441,8 +457,9 @@ template ReferenceQueuedRedeemVault
           archive cid
           archive request.anchor
           _ <- exercise request.shareAllocation V2.Allocation_Cancel with actors = executors; extraArgs = shareExtraArgs
-          pure (rejected request executors reason)
-        report vaultRegistrar vaultId reports
+          pure (request, rejected request executors reason)
+        report vaultRegistrar vaultId (map snd reports)
+        updateLabels vaultId vaultRegistrar labelBookCid [(r.owner, r.label) | (r, _) <- reports] []
 
     choice ReferenceQueuedRedeemVault_SetPriceLimits : ContractId ReferenceQueuedRedeemVault
       -- ^ Change the price limits, which the custodian must agree to.
@@ -588,6 +605,7 @@ instantOf' v = ReferenceVault with
   paused = v.paused
   underlyingTransferFactory = v.underlyingTransferFactory
   priceLimits = v.priceLimits
+  accrualTolerance = v.accrualTolerance
 
 instantOf : ReferenceQueuedRedeemVault -> Vault
 instantOf = toInterface . instantOf'

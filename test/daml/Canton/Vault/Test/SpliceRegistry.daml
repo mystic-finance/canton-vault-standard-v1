@@ -59,6 +59,7 @@ setup = do
       underlyingTransferFactory = toInterfaceContractId usd.rulesCid
       pricing = PoolPricing
       priceLimits = PriceLimits with maxIncreaseBpsPerYear = 1000000000000000000; maxDecreaseBps = 10000
+      accrualTolerance = hours 1
   priceCid <- submit (actAs [registrar, custodian]) do
     createCmd (firstPrice "test-token-vault" registrar custodian [] 100.0 100.0 None now (addRelTime now (hours 1)))
   pool <- holdingOf custodian usd.admin (V2.InstrumentId with admin = usd.admin; id = "USD") 100.0

@@ -55,6 +55,8 @@ template ReferenceQueuedDepositVault
       -- ^ The share registry's factories, the only ones fulfilment uses for it.
     priceLimits : PriceLimits
       -- ^ How far a roll may move the price on the registrar's word alone.
+    accrualTolerance : RelTime
+      -- ^ How long after the time an instant action names it may still be priced at it.
   where
     signatory vaultRegistrar, custodianOwner custodian
     observer executors
@@ -166,15 +168,17 @@ template ReferenceQueuedDepositVault
           feeCapBps = depositFeeBps
         pure Vault_RequestDepositResult with requestId = queuedRequestId; meta = emptyMetadata
 
-    nonconsuming choice ReferenceQueuedDepositVault_Bind : ContractId QueuedDepositRequest
-      -- ^ Bind a request's allocations, once made exactly as requested, before the request's `requestedBefore`.
-      -- Every condition is checked, so a governed vault can let any one member call it.
+    nonconsuming choice ReferenceQueuedDepositVault_Bind : (ContractId QueuedDepositRequest, ContractId LabelBook)
+      -- ^ Bind a request's allocations, made exactly as requested, before its `requestedBefore` and under a label none
+      -- of the requester's open requests has. Every condition is checked, so any one member of a governed vault can call it.
       with
         requestCid : ContractId RequestAllocations
         underlyingAllocation : ContractId V2.Allocation
           -- ^ The requester's escrow.
         shareAllocation : ContractId V2.Allocation
           -- ^ The receiver's authorization to be issued shares.
+        labelBookCid : ContractId LabelBook
+          -- ^ The vault's label book.
       controller executors
       do
         r <- fetch requestCid
@@ -187,10 +191,11 @@ template ReferenceQueuedDepositVault
         requireRequested "share authorization" vaultRegistrar r.settlement r.authorization shareAllocation
         archive requestCid
         let expiresAt = fromOptional r.fundBy r.escrow.settlementDeadline
+        bookCid <- takeLabel vaultId vaultRegistrar labelBookCid r.requester r.label expiresAt
         report vaultRegistrar vaultId [Report with
           owner = r.escrow.authorizer; receiver = r.authorization.authorizer; actors = executors; meta = emptyMetadata
           event = DepositRequested with request = RequestRef queuedRequestId r.label; assets = r.amount; deadline = expiresAt]
-        create QueuedDepositRequest with
+        requestCid <- create QueuedDepositRequest with
           vaultId; vaultRegistrar; executors
           requester = r.requester
           receiver = r.receiver
@@ -204,8 +209,9 @@ template ReferenceQueuedDepositVault
           requestedBefore = r.fundBy
           minSharesOut = r.minOut
           feeCapBps = r.feeCapBps
+        pure (requestCid, bookCid)
 
-    nonconsuming choice ReferenceQueuedDepositVault_Fulfil : ()
+    nonconsuming choice ReferenceQueuedDepositVault_Fulfil : ContractId LabelBook
       -- ^ Fulfil requests together, each at its struck price, or the current one if that gives fewer shares.
       with
         priceCid : ContractId VaultPrice
@@ -223,6 +229,8 @@ template ReferenceQueuedDepositVault
           -- ^ The underlying registry's context for allocating and settling.
         shareExtraArgs : ExtraArgs
           -- ^ The share registry's context for allocating and settling.
+        labelBookCid : ContractId LabelBook
+          -- ^ The vault's label book.
       controller executors
       do
         current <- priceOf (instantOf' this) priceCid
@@ -300,6 +308,7 @@ template ReferenceQueuedDepositVault
 
         recordFlow current (sum (map (.assets) requests)) (sum [s | (_, _, _, s, _) <- priced])
         report vaultRegistrar vaultId [reportOf r executors event | (r, _, _, _, event) <- priced]
+        updateLabels vaultId vaultRegistrar labelBookCid [(r.requester, r.label) | r <- requests] []
 
     nonconsuming choice ReferenceQueuedDepositVault_Cancel : ()
       -- ^ The requester cancels their request before its `requestedBefore`, before its price can be struck.
@@ -318,7 +327,7 @@ template ReferenceQueuedDepositVault
         archive request.anchor
         report vaultRegistrar vaultId [reportOf request [actor] (closed request CR_Cancelled)]
 
-    nonconsuming choice ReferenceQueuedDepositVault_Reject : ()
+    nonconsuming choice ReferenceQueuedDepositVault_Reject : ContractId LabelBook
       -- ^ End requests that cannot settle, returning each escrow and recording why. A request that
       -- fails fails its whole batch, so executors dry-run a batch, settle the rest and reject it.
       with
@@ -327,6 +336,8 @@ template ReferenceQueuedDepositVault
           -- ^ Why the requests cannot settle, kept on each rejection record.
         underlyingExtraArgs : ExtraArgs
           -- ^ The underlying registry's context for cancelling the escrows.
+        labelBookCid : ContractId LabelBook
+          -- ^ The vault's label book.
       controller executors
       do
         reports <- forA requestCids $ \cid -> do
@@ -336,8 +347,9 @@ template ReferenceQueuedDepositVault
           archive cid
           archive request.anchor
           _ <- exercise request.underlyingAllocation V2.Allocation_Cancel with actors = executors; extraArgs = underlyingExtraArgs
-          pure (rejected request executors reason)
-        report vaultRegistrar vaultId reports
+          pure (request, rejected request executors reason)
+        report vaultRegistrar vaultId (map snd reports)
+        updateLabels vaultId vaultRegistrar labelBookCid [(r.requester, r.label) | (r, _) <- reports] []
 
     choice ReferenceQueuedDepositVault_SetPriceLimits : ContractId ReferenceQueuedDepositVault
       -- ^ Change the price limits, which the custodian must agree to.
@@ -475,6 +487,7 @@ instantOf' v = ReferenceVault with
   paused = v.paused
   underlyingTransferFactory = v.underlyingTransferFactory
   priceLimits = v.priceLimits
+  accrualTolerance = v.accrualTolerance
 
 instantOf : ReferenceQueuedDepositVault -> Vault
 instantOf = toInterface . instantOf'

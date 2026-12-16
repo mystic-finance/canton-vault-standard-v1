@@ -82,7 +82,7 @@ setupVaultLimited limits depositFeeBps redeemFeeBps vaultAccrual cap = do
       paused = False
       underlyingTransferFactory = toInterfaceContractId registryTemplateCid
       pricing = PoolPricing
-      priceLimits = limits
+      priceLimits = limits; accrualTolerance = hours 1
   priceCid <- submit (actAs [registrar, custodian]) do
     createCmd (firstPrice "reference-1" registrar custodian [] 0.0 0.0 vaultAccrual now (addRelTime now (hours 1)))
 

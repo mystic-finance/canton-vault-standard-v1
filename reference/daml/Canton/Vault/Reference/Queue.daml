@@ -1,13 +1,14 @@
 -- | What the queued vaults share: pinned factories, allocation checks, struck prices and reports.
 module Canton.Vault.Reference.Queue where
 
+import DA.Action (filterA)
 import DA.List (dedup, sort, unique)
 import DA.Map qualified as Map
 import DA.Optional (fromOptional, isNone, isSome)
 import DA.TextMap qualified as TextMap
-import DA.Time (RelTime, addRelTime, isLedgerTimeGE, isLedgerTimeLT)
+import DA.Time (RelTime, addRelTime, convertRelTimeToMicroseconds, isLedgerTimeGE, isLedgerTimeLT, seconds)
 
-import Canton.Api.Vault.V1 (fillOrderKey, minRequestKey, requestDeadlineKey, requestFeeKey, requestPricingKey)
+import Canton.Api.Vault.V1 (fillOrderKey, maxRequestHorizonKey, minRequestKey, requestDeadlineKey, requestFeeKey, requestPricingKey)
 import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Reference.Log
 import Canton.Vault.Reference.V1 (ReferencePrice(..))
@@ -29,6 +30,8 @@ data RequestTerms = RequestTerms with
       -- ^ Whether the executors set each fill's fee, up to the one shown at the request.
     requesterDeadline : Bool
       -- ^ Whether a request may set a deadline earlier than its `requestedBefore` plus the window.
+    maxHorizon : RelTime
+      -- ^ The longest a request's `requestedBefore` may be after its `requestedAt`.
   deriving (Eq, Show, Serializable)
 
 -- | A request's escrow deadline, the requester's or its `requestedBefore` plus the window, once its times are checked.
@@ -38,12 +41,17 @@ requestDeadline terms window requestedAt requestedBefore deadline = do
   require "the request's requestedAt is not after the ledger time" started
   open <- isLedgerTimeLT requestedBefore
   require "the request is made before its requestedBefore" open
+  require "the request's requestedBefore is within the vault's horizon" (requestedBefore <= addRelTime requestedAt (seconds (horizonSeconds terms)))
   require "the vault sets every request's deadline" (terms.requesterDeadline || isNone deadline)
   let latest = addRelTime requestedBefore window
       chosen = fromOptional latest deadline
   require "the deadline is after the request's requestedBefore" (chosen > requestedBefore)
   require "the deadline is within the vault's settlement window" (chosen <= latest)
   pure chosen
+
+-- | The horizon in the whole seconds the vault publishes.
+horizonSeconds : RequestTerms -> Int
+horizonSeconds terms = convertRelTimeToMicroseconds terms.maxHorizon / 1000000
 
 -- | The settlement id every allocation for a request to the vault carries, beside a contract id naming the request.
 requestSettlementId : Text -> Text
@@ -65,7 +73,8 @@ requestPolicies terms fillOrder minRequest = Metadata with
     [ (requestPricingKey, "period-close")
     , (requestFeeKey, if terms.feeByRule then "rule" else "fill")
     , (fillOrderKey, fillOrder)
-    , (requestDeadlineKey, if terms.requesterDeadline then "requester" else "vault") ]
+    , (requestDeadlineKey, if terms.requesterDeadline then "requester" else "vault")
+    , (maxRequestHorizonKey, show (horizonSeconds terms)) ]
       <> [(minRequestKey, show m) | Some m <- [minRequest]]
 
 -- | A fill's fee in basis points: the executors' under a rule, capped at the request's, or the view's.
@@ -182,6 +191,59 @@ fetchSigned what admin cid = do
 -- | Whether the registry's admin signed the allocation, so its view can be believed.
 signedBy : Party -> V2.Allocation -> Bool
 signedBy admin allocation = admin `elem` signatory allocation
+
+-- | The context key for the vault's label book in a reclaim.
+labelBookKey : Text
+labelBookKey = "cantonVaultV1/labelBook"
+
+-- | A bound request's label, while the request is open.
+data OpenLabel = OpenLabel with
+    requester : Party
+    label : Text
+    deadline : Time
+      -- ^ The request's escrow deadline, after which its label is free unless a rest awaits reclaim.
+    rest : Bool
+      -- ^ Whether a fill left a rest, whose label stays taken until it is reclaimed.
+  deriving (Eq, Show, Serializable)
+
+-- | The labels of a queued vault's open requests; the registrar creates one per vault.
+template LabelBook
+  with
+    vaultId : Text
+    vaultRegistrar : Party
+    executors : [Party]
+    labels : [OpenLabel]
+  where
+    signatory vaultRegistrar
+    observer executors
+
+-- | The vault's label book and its labels still open, those past their deadline with no rest dropped.
+openLabels : Text -> Party -> ContractId LabelBook -> Update (LabelBook, [OpenLabel])
+openLabels vaultId registrar bookCid = do
+  book <- fetch bookCid
+  require' ("labelBook.vaultRegistrar", book.vaultRegistrar) isEqualR ("vaultRegistrar", registrar)
+  require' ("labelBook.vaultId", book.vaultId) isEqualR ("vaultId", vaultId)
+  live <- filterA (\l -> if l.rest then pure True else isLedgerTimeLT l.deadline) book.labels
+  pure (book, live)
+
+-- | Records a bound request's label, refusing one the requester's open requests already have.
+takeLabel : Text -> Party -> ContractId LabelBook -> Party -> Text -> Time -> Update (ContractId LabelBook)
+takeLabel vaultId registrar bookCid requester label deadline = do
+  (book, live) <- openLabels vaultId registrar bookCid
+  require "the requester has no open request with the label" (not (any (sameLabel (requester, label)) live))
+  archive bookCid
+  create book with labels = (OpenLabel with requester; label; deadline; rest = False) :: live
+
+-- | Frees the labels of requests that ended, and holds those whose rest awaits a reclaim.
+updateLabels : Text -> Party -> ContractId LabelBook -> [(Party, Text)] -> [(Party, Text)] -> Update (ContractId LabelBook)
+updateLabels vaultId registrar bookCid freed held = do
+  (book, live) <- openLabels vaultId registrar bookCid
+  archive bookCid
+  let kept = [if any (`sameLabel` l) held then l with rest = True else l | l <- live, not (any (`sameLabel` l) freed)]
+  create book with labels = kept
+
+sameLabel : (Party, Text) -> OpenLabel -> Bool
+sameLabel (requester, label) l = l.requester == requester && l.label == label
 
 -- | Refuses a batch whose requests share a label or an allocation, which would collide when settled.
 requireDistinct : [(Party, Text)] -> [ContractId V2.Allocation] -> Update ()

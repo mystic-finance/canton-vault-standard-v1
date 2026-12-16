@@ -1,6 +1,7 @@
 -- | A fill rule the executors create once, through which any party fills a queued deposit vault's requests.
 module Canton.Vault.Test.FillRule where
 
+import DA.Action (void)
 import DA.Assert ((===))
 import Daml.Script
 
@@ -8,7 +9,7 @@ import Canton.Api.Vault.V1
 import Canton.Vault.Reference.QueuedDeposit qualified as Q
 import Canton.Vault.Reference.Queue qualified as Q
 import Canton.Vault.Test.CrossAdminSettlement (tokenArgs, lockedTokens)
-import Canton.Vault.Test.QueueSupport (failsWith)
+import Canton.Vault.Test.QueueSupport (failsWith, labelBook)
 import Canton.Vault.Test.QueuedDeposit
 
 import Splice.Api.Token.MetadataV1 (ExtraArgs)
@@ -32,6 +33,7 @@ template FillRule
         priceCid : ContractId VaultPrice
         requestCids : [ContractId Q.QueuedDepositRequest]
         priceCids : [ContractId Q.PeriodPrice]
+        labelBookCid : ContractId Q.LabelBook
         underlyingExtraArgs : ExtraArgs
         shareExtraArgs : ExtraArgs
       controller caller
@@ -41,8 +43,8 @@ template FillRule
         names <- forA requestCids $ \cid -> do
           r <- fetch cid
           pure (partyToText r.requester <> "/" <> r.label)
-        exercise vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
-          priceCid; requestCids; priceCids; feeBps; underlyingExtraArgs; shareExtraArgs
+        void $ exercise vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
+          priceCid; requestCids; priceCids; feeBps; underlyingExtraArgs; shareExtraArgs; labelBookCid
           batch = "rule:" <> mconcat (map (<> ";") names)
 
 -- | The executors' one vote: the rule for the vault in the environment.
@@ -74,9 +76,10 @@ fillThroughRule env caller ruleCid requests = do
   now <- current env
   shown <- disclosuresFor now ruleCid requests
   prices <- pricesOf now
-  trySubmit (actAs caller <> discloseMany shown) do
+  (labelBookCid, bookD) <- labelBook env.registrar env.vaultId [env.venue]
+  trySubmit (actAs caller <> discloseMany (bookD :: shown)) do
     exerciseCmd ruleCid FillRule_Fill with
-      caller
+      caller; labelBookCid
       vaultCid = now.vaultCid
       priceCid = toInterfaceContractId now.priceCid
       requestCids = map (.requestCid) requests
@@ -95,7 +98,8 @@ anyoneFillsThroughTheExecutorsRule = script do
   ready <- readyToFill env [a, b]
   shown <- disclosuresFor ready ruleCid [a, b]
   batch <- batchFor ready [a, b]
-  failsWith "requires authorizers" =<< trySubmit (actAs keeper <> discloseMany shown) (fulfilCmd ready [a, b] [] batch)
+  (book, _) <- labelBook env.registrar env.vaultId [env.venue]
+  failsWith "requires authorizers" =<< trySubmit (actAs keeper <> discloseMany shown) (fulfilCmd ready book [a, b] [] batch)
   Right () <- fillThroughRule ready keeper ruleCid [a, b]
   tokens env (sharesId env) env.alice >>= (=== 150.0)
   tokens env (usdId env) env.custodian >>= (=== 150.0)
@@ -143,9 +147,10 @@ anArchivedRuleFillsNothing = script do
   submit env.venue (archiveCmd ruleCid)
   now <- current ready
   prices <- pricesOf now
-  result <- trySubmit (actAs keeper <> discloseMany shown) do
+  (labelBookCid, bookD) <- labelBook env.registrar env.vaultId [env.venue]
+  result <- trySubmit (actAs keeper <> discloseMany (bookD :: shown)) do
     exerciseCmd ruleCid FillRule_Fill with
-      caller = keeper; vaultCid = now.vaultCid; priceCid = toInterfaceContractId now.priceCid
+      caller = keeper; vaultCid = now.vaultCid; priceCid = toInterfaceContractId now.priceCid; labelBookCid
       requestCids = [req.requestCid]; priceCids = prices
       underlyingExtraArgs = tokenArgs now.usd; shareExtraArgs = tokenArgs now.shares
   failsWith "NotActive" result

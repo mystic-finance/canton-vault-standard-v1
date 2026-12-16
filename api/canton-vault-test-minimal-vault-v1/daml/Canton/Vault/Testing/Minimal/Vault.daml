@@ -33,8 +33,42 @@ offset : Decimal
 offset = 0.0000000001
 
 roundDown, roundUp : Decimal -> Decimal -> Decimal -> Decimal
-roundDown a b c = let p = N.mul @20 a b; q = N.div @10 p c in if N.mul @20 q c > p then q - ulp else q
-roundUp a b c = let p = N.mul @20 a b; q = N.div @10 p c in if N.mul @20 q c < p then q + ulp else q
+roundDown = mulDiv False
+roundUp = mulDiv True
+
+-- | `a * b / c` rounded as asked, exact for any operands whose result fits a Decimal.
+mulDiv : Bool -> Decimal -> Decimal -> Decimal -> Decimal
+mulDiv up a b c =
+  let (q, r) = mulDivRem (units (abs a)) (units (abs b)) (units (abs c))
+      negative = ((a < 0.0) /= (b < 0.0)) /= (c < 0.0)
+      n = if negative == up || r == zero then q else q + one
+  in N.mul @10 (if negative then negate n else n) ulp
+
+units : Decimal -> Numeric 0
+units x = N.mul @0 x (10000000000.0 : Decimal)
+
+zero, one, base : Numeric 0
+zero = intToNumeric 0
+one = intToNumeric 1
+base = intToNumeric 100000000
+
+divRem : Numeric 0 -> Numeric 0 -> (Numeric 0, Numeric 0)
+divRem x c =
+  let q0 = N.div @0 x c
+      q = if N.mul @0 q0 c > x then q0 - one else q0
+  in (q, x - N.mul @0 q c)
+
+mulDivRem : Numeric 0 -> Numeric 0 -> Numeric 0 -> (Numeric 0, Numeric 0)
+mulDivRem a b c = foldl step (zero, zero) (digits b [])
+  where
+    step (q, r) d =
+      let (q', r') = divRem (N.mul @0 r base + N.mul @0 a d) c
+      in (N.mul @0 q base + q', r')
+
+digits : Numeric 0 -> [Numeric 0] -> [Numeric 0]
+digits x acc
+  | x == zero = acc
+  | otherwise = let (q, d) = divRem x base in digits q (d :: acc)
 
 parties : Account -> [Party]
 parties a = dedup (optionalToList a.owner <> optionalToList a.provider)

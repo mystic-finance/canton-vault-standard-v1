@@ -15,6 +15,7 @@ import Canton.Vault.Reference.QueuedRedeem qualified as R
 import Canton.Vault.Test.AttestedRedeem qualified as Attested
 import Canton.Vault.Test.QueuedDeposit qualified as QD
 import Canton.Vault.Test.QueuedRedeem qualified as QR
+import Canton.Vault.Test.QueueSupport (labelBook)
 
 import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.AllocationRequestV2 qualified as AR
@@ -52,9 +53,10 @@ fundedDeposit env label assets = do
   receiving <- QD.authorizationAsRequested env r
   now <- QD.current env
   vd <- QD.vaultDisclosure now
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
   tree <- submitTree (actAs env.venue <> discloseMany [vd, env.usd.disclosure, env.shares.disclosure]) do
     exerciseCmd now.vaultCid Q.ReferenceQueuedDepositVault_Bind with
-      requestCid = cid; underlyingAllocation = escrowed; shareAllocation = receiving
+      requestCid = cid; underlyingAllocation = escrowed; shareAllocation = receiving; labelBookCid
   req <- QD.requestOf env env.alice label
   pure (rid, req, QD.reported tree)
 
@@ -67,9 +69,10 @@ fundedRedeem env label shares = do
   receiving <- QR.receiptAsRequested env r
   now <- QR.current env
   vd <- QR.vaultDisclosure now
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
   tree <- submitTree (actAs env.venue <> discloseMany [vd, env.usd.disclosure, env.shares.disclosure]) do
     exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_Bind with
-      requestCid = cid; shareAllocation = escrowed; underlyingAllocation = receiving
+      requestCid = cid; shareAllocation = escrowed; underlyingAllocation = receiving; labelBookCid
   req <- QR.requestOf env env.alice label
   pure (rid, req, QR.reported tree)
 

@@ -62,7 +62,7 @@ setupMin minRequest = setupTerms 0 0 minRequest openTerms
 
 -- | Terms that charge the view's fee at the fill and take a requester's earlier deadline.
 openTerms : Q.RequestTerms
-openTerms = Q.RequestTerms with feeByRule = False; requesterDeadline = True
+openTerms = Q.RequestTerms with feeByRule = False; requesterDeadline = True; maxHorizon = days 30
 
 -- | The vault with the deposit and redemption fees, minimum and request terms given.
 setupTerms : Int -> Int -> Optional Decimal -> Q.RequestTerms -> Script Env
@@ -93,7 +93,7 @@ setupTerms depositFeeBps redeemFeeBps minRequest terms = do
       underlyingFactories = factoriesOf usd
       shareFactories = factoriesOf shares
       pricing = PoolPricing
-      priceLimits = generousLimits
+      priceLimits = generousLimits; accrualTolerance = hours 1
   priceCid <- submit (actAs [registrar, custodian]) do
     createCmd (firstPrice vaultId registrar custodian [venue] 0.0 0.0 None now (addRelTime now (hours 1)))
   pure Env with
@@ -216,8 +216,9 @@ bindAs : Env -> Party -> ContractId Q.RequestAllocations -> ContractId V2.Alloca
 bindAs env party requestCid underlyingAllocation shareAllocation = do
   now <- current env
   vd <- vaultDisclosure now
-  trySubmit (actAs party <> discloseMany [vd, env.usd.disclosure, env.shares.disclosure]) do
-    exerciseCmd now.vaultCid Q.ReferenceQueuedDepositVault_Bind with requestCid; underlyingAllocation; shareAllocation
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
+  fmap fst <$> trySubmit (actAs party <> discloseMany [vd, env.usd.disclosure, env.shares.disclosure]) do
+    exerciseCmd now.vaultCid Q.ReferenceQueuedDepositVault_Bind with requestCid; underlyingAllocation; shareAllocation; labelBookCid
 
 -- | A request the vault recorded, with the allocations it binds.
 data Req = Req with
@@ -247,8 +248,9 @@ requestFor env party receiver label assets minSharesOut = do
 queueRequest : Env -> Party -> Text -> Decimal -> Script (RequestId, Req)
 queueRequest env party label assets = requestFor env party party label assets None
 
-fulfilCmd : Env -> [Req] -> [ContractId Q.PeriodPrice] -> Text -> Commands ()
-fulfilCmd env requests prices batch = exerciseCmd env.vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
+fulfilCmd : Env -> ContractId Q.LabelBook -> [Req] -> [ContractId Q.PeriodPrice] -> Text -> Commands ()
+fulfilCmd env labelBookCid requests prices batch = void $ exerciseCmd env.vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
+  labelBookCid
   priceCid = toInterfaceContractId env.priceCid
   batch
   requestCids = map (.requestCid) requests
@@ -299,7 +301,8 @@ fulfilAtTree env party requests prices = do
   now <- current env
   locked <- lockedTokens env.usd (map (.underlyingAllocation) requests)
   batch <- batchFor env requests
-  trySubmitTree (actAs party <> discloseMany ([env.usd.disclosure, env.shares.disclosure] <> locked)) (fulfilCmd now requests prices batch)
+  (book, _) <- labelBook env.registrar env.vaultId [env.venue]
+  trySubmitTree (actAs party <> discloseMany ([env.usd.disclosure, env.shares.disclosure] <> locked)) (fulfilCmd now book requests prices batch)
 
 fulfilNow : Env -> Party -> [Req] -> Script (Either SubmitError ())
 fulfilNow env party requests = fmap (const ()) <$> fulfilNowTree env party requests
@@ -483,8 +486,9 @@ fulfilmentByAnotherPartyIsRefused = script do
   (_, req) <- queueRequest env env.alice "r1" 100.0
   vd <- vaultDisclosure env
   locked <- lockedTokens env.usd [req.underlyingAllocation]
+  (book, _) <- labelBook env.registrar env.vaultId [env.venue]
   failsWith "requires authorizers" =<<
-    trySubmit (actAs env.alice <> discloseMany ([vd, env.usd.disclosure, env.shares.disclosure] <> locked)) (fulfilCmd env [req] [] "b1")
+    trySubmit (actAs env.alice <> discloseMany ([vd, env.usd.disclosure, env.shares.disclosure] <> locked)) (fulfilCmd env book [req] [] "b1")
   tokens env (sharesId env) env.alice >>= (=== 0.0)
 
 -- | A share batch that fails after the underlying batch settled takes the underlying back with it.
@@ -656,9 +660,10 @@ acceptedFundingIsReported = script do
   escrowed <- escrowAsRequested env r
   receiving <- authorizationAsRequested env r
   vd <- vaultDisclosure env
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
   tree <- submitTree (actAs env.venue <> discloseMany [vd, env.usd.disclosure, env.shares.disclosure]) do
     exerciseCmd env.vaultCid Q.ReferenceQueuedDepositVault_Bind with
-      requestCid = cid; underlyingAllocation = escrowed; shareAllocation = receiving
+      requestCid = cid; underlyingAllocation = escrowed; shareAllocation = receiving; labelBookCid
   reported tree === [DepositRequested with request = RequestRef rid "r1"; assets = 100.0; deadline = fromSome r.escrow.settlementDeadline]
   map (.observers) (vaultReports tree) === [[env.alice, bob, env.venue]]
 
@@ -905,9 +910,10 @@ providerAccountEscrowIsFulfilled = script do
   req <- requestOf env env.alice "r1"
   next <- nextPeriod env
   locked <- lockedTokens env.usd [req.underlyingAllocation]
-  Right () <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked)) do
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
+  Right _ <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked)) do
     exerciseCmd next.vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
-      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []; feeBps = None
+      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []; feeBps = None; labelBookCid
       underlyingExtraArgs = args; shareExtraArgs = tokenArgs env.shares
   tokens env (sharesId env) env.alice >>= (=== 100.0)
   tokens env (usdId env) env.custodian >>= (=== 100.0)
@@ -933,9 +939,10 @@ providerAccountReceiverIsIssuedShares = script do
   req <- requestOf env env.alice "r1"
   next <- nextPeriod env
   locked <- lockedTokens env.usd [req.underlyingAllocation]
-  Right () <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked)) do
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
+  Right _ <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked)) do
     exerciseCmd next.vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
-      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []; feeBps = None
+      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []; feeBps = None; labelBookCid
       underlyingExtraArgs = tokenArgs env.usd; shareExtraArgs = args
   held <- query @Token env.alice
   sum [h.holding.amount | (_, h) <- held, h.holding.account == account, h.holding.instrumentId == sharesId env] === 100.0
@@ -1063,17 +1070,37 @@ requestsOf env party label = do
   pure [ Req with requestCid = cid; underlyingAllocation = r.underlyingAllocation; shareAllocation = r.shareAllocation
        | (cid, r) <- held, r.vaultId == env.vaultId, r.label == label ]
 
--- | Two requests under one label would collide when settled, so a batch holding both is refused; apart, each goes through.
-aBatchRepeatingALabelIsRefused : Script ()
-aBatchRepeatingALabelIsRefused = script do
+-- | A label is taken while the requester's request under it is open, and free once it is filled.
+aLabelInUseIsRefused : Script ()
+aLabelInUseIsRefused = script do
   env <- setup
-  _ <- queueRequest env env.alice "same" 10.0
+  (_, first) <- queueRequest env env.alice "same" 10.0
+  Right _ <- requestTerms env env.alice "same" 20.0 env.alice None
+  (cid, r) <- published env env.alice "same"
+  escrowed <- escrowAsRequested env r
+  receiving <- authorizationAsRequested env r
+  failsWith "the requester has no open request with the label" =<< bindAs env env.venue cid escrowed receiving
+  bob <- allocateParty "bob"
+  (_, theirs) <- queueRequest env bob "same" 5.0
+  Right () <- fulfilAs env env.venue [first, theirs]
+  Right _ <- requestTerms env env.alice "same" 30.0 env.alice None
+  open <- query @Q.RequestAllocations env.alice
+  [(again, r')] <- pure [(c, x) | (c, x) <- open, x.label == "same", x.amount == 30.0]
+  escrowed' <- escrowAsRequested env r'
+  receiving' <- authorizationAsRequested env r'
+  Right _ <- bindAs env env.venue again escrowed' receiving'
+  tokens env (sharesId env) env.alice >>= (=== 10.0)
+
+-- | A cancelled request's label is free again once the request's deadline has passed.
+aCancelledLabelIsFreeAfterItsDeadline : Script ()
+aCancelledLabelIsFreeAfterItsDeadline = script do
+  env <- setup
+  (_, first) <- queueRequest env env.alice "same" 10.0
+  Some q <- queryContractId env.registrar first.requestCid
+  Right _ <- cancelTreeAs env env.alice first
+  setTime q.expiresAt
   _ <- queueRequest env env.alice "same" 20.0
-  [a, b] <- requestsOf env env.alice "same"
-  failsWith "each request in the batch has its own label" =<< fulfilAs env env.venue [a, b]
-  Right () <- fulfilAs env env.venue [a]
-  Right () <- fulfilAs env env.venue [b]
-  tokens env (sharesId env) env.alice >>= (=== 30.0)
+  pure ()
 
 emptyFulfilmentIsRefused : Script ()
 emptyFulfilmentIsRefused = script do
@@ -1212,8 +1239,10 @@ rejectTreeAs env party requests reason = do
   now <- current env
   vd <- vaultDisclosure now
   locked <- lockedTokens env.usd (map (.underlyingAllocation) requests)
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
   trySubmitTree (actAs party <> discloseMany ([vd, env.usd.disclosure] <> locked)) do
     exerciseCmd now.vaultCid Q.ReferenceQueuedDepositVault_Reject with
+      labelBookCid
       requestCids = map (.requestCid) requests
       reason
       underlyingExtraArgs = tokenArgs env.usd

@@ -7,7 +7,7 @@ import DA.Foldable (forA_, maximum)
 import DA.List (dedup, head, sort, (!!))
 import DA.Optional (fromSome, isNone, isSome)
 import DA.TextMap qualified as TextMap
-import DA.Time (RelTime, addRelTime, seconds)
+import DA.Time (RelTime, addRelTime, days, seconds)
 import Daml.Script
 
 import Canton.Api.Vault.V1 (Vault, VaultPrice)
@@ -25,6 +25,7 @@ import Canton.Vault.Test.Periods (disclosuresFor, poolDisclosures, rollPeriod)
 import Canton.Vault.Test.QueuedDeposit qualified as QD
 import Canton.Vault.Test.QueuedRedeem qualified as QR
 import Canton.Vault.Test.AttestedRedeem qualified as AR
+import Canton.Vault.Test.QueueSupport (labelBook)
 import Canton.Vault.Testing.V1.Harness
 import Canton.Vault.Testing.V1.Queued (partlyFilledRestsAreReclaimed, shortfallsFollowTheFillOrder)
 import Canton.Vault.Testing.V1.Suite qualified as Suite
@@ -214,7 +215,7 @@ queuedConfig : VaultConfig -> Bool
 queuedConfig c = all (== c.depositFeeBps) [c.mintFeeBps, c.withdrawFeeBps, c.redeemFeeBps] && isNone c.depositCap && isNone c.accrual
 
 termsOf : VaultConfig -> R.RequestTerms
-termsOf c = R.RequestTerms with feeByRule = c.feeByRule; requesterDeadline = not c.vaultSetsDeadline
+termsOf c = R.RequestTerms with feeByRule = c.feeByRule; requesterDeadline = not c.vaultSetsDeadline; maxHorizon = days 30
 
 queuedDepositDeployment : QD.Env -> Deployment
 queuedDepositDeployment env = Deployment with
@@ -242,9 +243,10 @@ queuedDepositDeployment env = Deployment with
       (cid, _) <- QD.published env requester label
       now <- QD.current env
       vd <- QD.vaultDisclosure now
+      (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
       tree <- trySubmitTree (actAs env.venue <> discloseMany [vd, env.usd.disclosure, env.shares.disclosure]) do
         exerciseCmd now.vaultCid Q.ReferenceQueuedDepositVault_Bind with
-          requestCid = cid; underlyingAllocation = allocations !! 0; shareAllocation = allocations !! 1
+          requestCid = cid; underlyingAllocation = allocations !! 0; shareAllocation = allocations !! 1; labelBookCid
       pure (pure <$> tree)
     fill = do
       live <- query @Q.QueuedDepositRequest env.registrar
@@ -300,9 +302,10 @@ queuedRedeemDeployment env = Deployment with
       (cid, _) <- QR.published env requester label
       now <- QR.current env
       vd <- QR.vaultDisclosure now
+      (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
       tree <- trySubmitTree (actAs env.venue <> discloseMany [vd, env.usd.disclosure, env.shares.disclosure]) do
         exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_Bind with
-          requestCid = cid; shareAllocation = allocations !! 0; underlyingAllocation = allocations !! 1
+          requestCid = cid; shareAllocation = allocations !! 0; underlyingAllocation = allocations !! 1; labelBookCid
       pure (pure <$> tree)
     fill = do
       live <- query @R.QueuedRedeemRequest env.registrar
@@ -327,14 +330,16 @@ queuedRedeemDeployment env = Deployment with
       held <- map fst <$> AR.heldShares env
       heldDs <- disclosed env.registrar held
       vd <- QR.vaultDisclosure env
+      (book, bookD) <- labelBook env.registrar env.vaultId [env.venue]
       let ids cids = AV_List [AV_ContractId (toAnyContractId c) | c <- cids]
           args = tokenArgs env.shares
           named = TextMap.fromList
             [ (R.redeemRequestsKey, ids [cid | (cid, r) <- live, r.vaultId == env.vaultId, r.sender == account, r.label == label])
-            , (shareHoldingsKey, ids held) ]
+            , (shareHoldingsKey, ids held)
+            , (R.labelBookKey, ids [book]) ]
       pure Prepared with
         extraArgs = args with context = args.context with values = TextMap.union named args.context.values
-        disclosures = [vd, env.shares.disclosure] <> heldDs
+        disclosures = [vd, env.shares.disclosure, bookD] <> heldDs
   -- The test token needs the custodian's consent to receive, so the operator issues shares and books the flow.
   issue = Some $ \party assets -> do
     now <- QR.current env
@@ -403,8 +408,11 @@ noContext = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
 -- The suite against each
 --------------------------
 
-instantVaultConforms : Script ()
-instantVaultConforms = Suite.conformance referenceInstant
+-- In three scripts, as the queued-deposit vault's are.
+instantPricingConforms, instantVaultConforms, instantQueueConforms : Script ()
+instantPricingConforms = Suite.conformanceOf pricingProperties referenceInstant
+instantVaultConforms = Suite.conformanceOf vaultProperties referenceInstant
+instantQueueConforms = Suite.conformanceOf queueProperties referenceInstant
 
 -- In three scripts: in fewer, the script service cancels the run for its size.
 queuedDepositPricingConforms, queuedDepositVaultConforms, queuedDepositQueueConforms : Script ()

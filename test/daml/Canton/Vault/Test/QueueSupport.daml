@@ -2,16 +2,28 @@
 module Canton.Vault.Test.QueueSupport where
 
 import DA.Map qualified as Map
+import DA.Optional (fromSome)
 import DA.Text qualified as T
 import DA.TextMap qualified as TextMap
 import Daml.Script
 
 import Canton.Api.Vault.V1 qualified as V
+import Canton.Vault.Reference.Queue (LabelBook(..))
 import Canton.Vault.Reference.V1 (PriceLimits(..))
 
 import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.AllocationV2 qualified as V2
 import Splice.TokenStandard.Utils (basicAccount)
+
+-- | The vault's label book, created by its registrar on first use, and its disclosure.
+labelBook : Party -> Text -> [Party] -> Script (ContractId LabelBook, Disclosure)
+labelBook registrar vaultId executors = do
+  books <- query @LabelBook registrar
+  cid <- case [cid | (cid, b) <- books, b.vaultId == vaultId] of
+    cid :: _ -> pure cid
+    [] -> submit registrar (createCmd LabelBook with vaultId; vaultRegistrar = registrar; executors; labels = [])
+  d <- fromSome <$> queryDisclosure registrar cid
+  pure (cid, d)
 
 -- | Passes only if the submission was refused, and for the given reason.
 failsWith : Text -> Either SubmitError a -> Script ()
