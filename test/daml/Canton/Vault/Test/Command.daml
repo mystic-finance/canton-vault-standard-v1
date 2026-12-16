@@ -97,7 +97,7 @@ commandForAnotherVaultIsRefused = script do
       paused = False
       underlyingTransferFactory = f.registryCid
       pricing = PoolPricing
-      priceLimits = wideLimits
+      priceLimits = wideLimits; accrualTolerance = hours 1
   commandCid <- sign f venue (hours 24)
   Left _ <- run f venue commandCid sibling f.priceCid
   pure ()
@@ -121,7 +121,7 @@ commandForAnotherRegistrarIsRefused = script do
       paused = False
       underlyingTransferFactory = f.registryCid
       pricing = PoolPricing
-      priceLimits = wideLimits
+      priceLimits = wideLimits; accrualTolerance = hours 1
   commandCid <- sign f venue (hours 24)
   impostorD <- queryDisclosure rogue impostor
   registryD <- queryDisclosure f.underlyingAdmin f.registryTemplateCid

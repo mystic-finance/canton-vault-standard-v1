@@ -2,7 +2,7 @@
 module Canton.Vault.Test.DecGoverned where
 
 import DA.Assert ((===))
-import DA.Action (foldlA)
+import DA.Action (foldlA, void)
 import DA.Foldable (forA_)
 import DA.List (head)
 import DA.Optional (fromSomeNote)
@@ -16,7 +16,7 @@ import Canton.Vault.Reference.V1 (PeriodFlow(..), PriceEvidence(..), Pricing(..)
 import Canton.Vault.Test.CrossAdminSettlement (setupTokenRegistry, tokenArgs, lockedTokens)
 import Canton.Vault.Test.Prices (firstPrice)
 import Canton.Vault.Test.FillRule (FillRule(..), fillThroughRule)
-import Canton.Vault.Test.QueueSupport (failsWith, generousLimits)
+import Canton.Vault.Test.QueueSupport (failsWith, generousLimits, labelBook)
 import Canton.Vault.Test.QueuedDeposit
 
 import Splice.Api.Token.AllocationV2 qualified as V2
@@ -46,9 +46,11 @@ data Filling = Filling with
 data DecAction
   = Bind with
       vaultCid : ContractId Q.ReferenceQueuedDepositVault
+      labelBookCid : ContractId Q.LabelBook
       binds : [Binding]
   | Fill with
       vaultCid : ContractId Q.ReferenceQueuedDepositVault
+      labelBookCid : ContractId Q.LabelBook
       priceCid : ContractId VaultPrice
       requestCids : [ContractId Q.QueuedDepositRequest]
       priceCids : [ContractId Q.PeriodPrice]
@@ -69,6 +71,7 @@ data DecAction
       flowCids : [ContractId PeriodFlow]
       evidence : PriceEvidence
       validUntil : Time
+      labelBookCid : ContractId Q.LabelBook
       thenFill : Optional Filling
   deriving (Eq, Show, Serializable)
 
@@ -120,11 +123,9 @@ template DecProposal
         assertMsg "a member" (caller `elem` members)
         assertMsg "enough votes" (length votes >= threshold)
         case action of
-          Bind {vaultCid, binds} -> forA_ binds $ \b ->
-            exercise vaultCid Q.ReferenceQueuedDepositVault_Bind with
-              requestCid = b.requestCid; underlyingAllocation = b.underlyingAllocation; shareAllocation = b.shareAllocation
-          Fill {..} -> exercise vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
-            priceCid; requestCids; priceCids; batch; feeBps; underlyingExtraArgs; shareExtraArgs
+          Bind {vaultCid, labelBookCid, binds} -> void $ bindAll vaultCid labelBookCid binds
+          Fill {..} -> void $ exercise vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
+            priceCid; requestCids; priceCids; batch; feeBps; underlyingExtraArgs; shareExtraArgs; labelBookCid
           AdoptFillRule {..} -> () <$ create FillRule with executors = [dec]; vaultRegistrar; vaultId; feeBps
           AdoptMemberRule {..} -> () <$ create MemberRule with dec; members; vaultRegistrar; vaultId
           Roll {..} -> do
@@ -132,7 +133,7 @@ template DecProposal
             next <- exercise closed Q.ClosedQueuedPeriod_Open with flowCids; evidence; validUntil
             forA_ thenFill $ \f -> exercise vaultCid Q.ReferenceQueuedDepositVault_Fulfil with
               priceCid = toInterfaceContractId next; batch = f.batch; requestCids = f.requestCids; priceCids = []
-              feeBps = f.feeBps; underlyingExtraArgs = f.underlyingExtraArgs; shareExtraArgs = f.shareExtraArgs
+              feeBps = f.feeBps; underlyingExtraArgs = f.underlyingExtraArgs; shareExtraArgs = f.shareExtraArgs; labelBookCid
 
 -- | The party's standing consent to any one member binding its vault's requests, or expiring those left unbound.
 template MemberRule
@@ -149,14 +150,14 @@ template MemberRule
       with
         caller : Party
         vaultCid : ContractId Q.ReferenceQueuedDepositVault
+        labelBookCid : ContractId Q.LabelBook
         binds : [Binding]
       controller caller
       do
         assertMsg "a member" (caller `elem` members)
         vault <- fetch vaultCid
         assertMsg "the rule's vault" (vault.vaultRegistrar == vaultRegistrar && vault.vaultId == vaultId)
-        forA_ binds $ \b -> exercise vaultCid Q.ReferenceQueuedDepositVault_Bind with
-          requestCid = b.requestCid; underlyingAllocation = b.underlyingAllocation; shareAllocation = b.shareAllocation
+        void $ bindAll vaultCid labelBookCid binds
 
     nonconsuming choice MemberRule_Expire : ()
       with
@@ -193,6 +194,11 @@ governed gov voters action shown = case voters of
     voted <- foldlA (\c v -> submit v (exerciseCmd c DecProposal_Vote with voter = v)) cid others
     trySubmit (actAs proposer <> discloseMany shown) (exerciseCmd voted DecProposal_Execute with caller = proposer)
 
+-- | Binds each in turn, passing on the label book each bind leaves.
+bindAll : ContractId Q.ReferenceQueuedDepositVault -> ContractId Q.LabelBook -> [Binding] -> Update (ContractId Q.LabelBook)
+bindAll vaultCid = foldlA $ \bookCid b -> snd <$> exercise vaultCid Q.ReferenceQueuedDepositVault_Bind with
+  requestCid = b.requestCid; underlyingAllocation = b.underlyingAllocation; shareAllocation = b.shareAllocation; labelBookCid = bookCid
+
 -- | A request made and allocated as requested, waiting for the executors to bind it.
 unbound : Env -> Party -> Text -> Decimal -> Script (Binding, [Disclosure])
 unbound env party label assets = do
@@ -208,8 +214,9 @@ unbound env party label assets = do
 bindRound : Env -> Gov -> [Party] -> [(Binding, [Disclosure])] -> Script (Either SubmitError ())
 bindRound env gov voters pending = do
   vd <- vaultDisclosure env
-  governed gov voters (Bind with vaultCid = env.vaultCid; binds = map fst pending)
-    ([vd, env.usd.disclosure, env.shares.disclosure] <> concatMap snd pending)
+  (labelBookCid, bookD) <- labelBook env.registrar env.vaultId [env.venue]
+  governed gov voters (Bind with vaultCid = env.vaultCid; labelBookCid; binds = map fst pending)
+    ([vd, bookD, env.usd.disclosure, env.shares.disclosure] <> concatMap snd pending)
 
 -- | Everything a member needs shown to fill the requests.
 fillShown : Env -> [Req] -> Script [Disclosure]
@@ -226,7 +233,8 @@ fillShown env requests = do
     Some sd <- queryDisclosure env.registrar (coerceContractId r.shareAllocation : ContractId TokenAllocationV2)
     pure [rd, ad, ud, sd]
   locked <- lockedTokens env.usd (map (.underlyingAllocation) requests)
-  pure ([vd, pd, env.usd.disclosure, env.shares.disclosure] <> struck <> concat held <> locked)
+  (_, bookD) <- labelBook env.registrar env.vaultId [env.venue]
+  pure ([vd, pd, bookD, env.usd.disclosure, env.shares.disclosure] <> struck <> concat held <> locked)
 
 fillRound : Env -> Gov -> [Party] -> [Req] -> Script (Either SubmitError ())
 fillRound env gov voters requests = do
@@ -234,8 +242,9 @@ fillRound env gov voters requests = do
   shown <- fillShown ready requests
   prices <- pricesOf ready
   batch <- batchFor ready requests
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
   governed gov voters (Fill with
-    vaultCid = ready.vaultCid; priceCid = toInterfaceContractId ready.priceCid
+    vaultCid = ready.vaultCid; labelBookCid; priceCid = toInterfaceContractId ready.priceCid
     requestCids = map (.requestCid) requests; priceCids = prices; batch; feeBps = ready.fillFeeBps
     underlyingExtraArgs = tokenArgs ready.usd; shareExtraArgs = tokenArgs ready.shares) shown
 
@@ -317,7 +326,7 @@ registrarExecutes = do
       paused = False; minRequest = None; terms = openTerms
       underlyingTransferFactory = toInterfaceContractId usd.rulesCid
       underlyingFactories = factoriesOf usd; shareFactories = factoriesOf shares
-      pricing = PoolPricing; priceLimits = generousLimits
+      pricing = PoolPricing; priceLimits = generousLimits; accrualTolerance = hours 1
   priceCid <- submit (actAs [registrar, custodian]) do
     createCmd (firstPrice vaultId registrar custodian [registrar] 0.0 0.0 None now (addRelTime now (hours 1)))
   pure Env with
@@ -341,8 +350,9 @@ rollFor period env gov voters requests = do
   t <- getTime
   vd <- vaultDisclosure now
   pd <- priceDisclosure now
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
   governed gov voters (Roll with
-    vaultCid = now.vaultCid; endingCid = now.priceCid; flowCids
+    vaultCid = now.vaultCid; endingCid = now.priceCid; flowCids; labelBookCid
     evidence = PoolHoldings (map toInterfaceContractId poolCids)
     validUntil = addRelTime t period
     thenFill = if null requests then None else Some Filling with
@@ -392,8 +402,9 @@ noFillBeforeTheRoll = script do
   now <- current env
   shown <- fillShown now reqs
   batch <- batchFor now reqs
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
   failsWith "rate period is still open" =<< governed gov [gov.m1, gov.m2] (Fill with
-    vaultCid = now.vaultCid; priceCid = toInterfaceContractId now.priceCid
+    vaultCid = now.vaultCid; labelBookCid; priceCid = toInterfaceContractId now.priceCid
     requestCids = map (.requestCid) reqs; priceCids = []; batch; feeBps = now.fillFeeBps
     underlyingExtraArgs = tokenArgs now.usd; shareExtraArgs = tokenArgs now.shares) shown
 
@@ -408,8 +419,9 @@ memberBind : Env -> ContractId MemberRule -> Party -> [(Binding, [Disclosure])] 
 memberBind env ruleCid member pending = do
   vd <- vaultDisclosure env
   Some rule <- queryDisclosure env.venue ruleCid
-  trySubmit (actAs member <> discloseMany ([rule, vd, env.usd.disclosure, env.shares.disclosure] <> concatMap snd pending)) do
-    exerciseCmd ruleCid MemberRule_Bind with caller = member; vaultCid = env.vaultCid; binds = map fst pending
+  (labelBookCid, bookD) <- labelBook env.registrar env.vaultId [env.venue]
+  trySubmit (actAs member <> discloseMany ([rule, vd, bookD, env.usd.disclosure, env.shares.disclosure] <> concatMap snd pending)) do
+    exerciseCmd ruleCid MemberRule_Bind with caller = member; vaultCid = env.vaultCid; labelBookCid; binds = map fst pending
 
 memberExpire : Env -> ContractId MemberRule -> Party -> ContractId Q.RequestAllocations -> Script (Either SubmitError ())
 memberExpire env ruleCid member requestCid = do

@@ -17,22 +17,24 @@ import Splice.Api.Token.HoldingV2
 -- Types
 ---------
 
--- | Per-second yield model used to accrue a vault's total assets.
+-- | Yearly yield model used to accrue a vault's total assets.
 --
 -- Assets accrued from `Rate.asOf` to time `t` are, in Daml `Decimal`
--- arithmetic evaluated as written, `totalAssets * (1.0 + ratePerSecond * dt)`
--- for `AccrualSimple` and `totalAssets * exp (ratePerSecond * dt)` for
--- `AccrualCompounding`, where `exp` is `DA.Math.exp` and `dt` is the
--- microseconds from `asOf` to `t` divided by `1000000.0`. When `dt` is not
--- positive, assets do not accrue.
+-- arithmetic evaluated as written,
+-- `totalAssets * (1.0 + ratePerYear * us / 31536000000000.0)` for
+-- `AccrualSimple` and `totalAssets * exp (ratePerYear * us / 31536000000000.0)`
+-- for `AccrualCompounding`, where `exp` is `DA.Math.exp`, `us` is the
+-- microseconds from `asOf` to `t` as a `Decimal`, and a year is 365 days. When
+-- `us` is not positive, assets do not accrue.
 data Accrual
   = AccrualSimple with
-      ratePerSecond : Decimal
-        -- ^ The simple-linear rate (APR): assets grow by this fraction of
-        -- their value at `asOf` for every elapsed second.
+      ratePerYear : Decimal
+        -- ^ The simple rate per year (APR): assets grow by this fraction of
+        -- their value at `asOf` over 365 days.
   | AccrualCompounding with
-      ratePerSecond : Decimal
-        -- ^ The continuously-compounding rate (APY).
+      ratePerYear : Decimal
+        -- ^ The continuously compounding rate per year: assets grow by a
+        -- factor of `exp ratePerYear` over 365 days.
   deriving (Show, Eq, Serializable)
 
 -- | A price from outside the ledger that a vault's value depends on.
@@ -159,6 +161,21 @@ eligibilityKey = "canton-vault/eligibility"
 delegationKey : Text
 delegationKey = "canton-vault/delegation"
 
+-- | The `extraArgs` context key naming, as a time, when an instant action on a
+-- vault whose price has an accrual is priced. The vault MUST price the action
+-- at that time, and MUST fail it unless the ledger time is at or after it and
+-- before it plus the vault's `accrualToleranceKey`; the action then produces
+-- what the matching preview returns evaluated at that time. An action that
+-- names no time is priced at the ledger time.
+accrualTimeKey : Text
+accrualTimeKey = "canton-vault/accrual-time"
+
+-- | The `VaultView` metadata key giving, in whole seconds, how long after the
+-- time named under `accrualTimeKey` an instant action may still be priced at
+-- it. A vault whose prices have an accrual MUST set it.
+accrualToleranceKey : Text
+accrualToleranceKey = "canton-vault/accrual-tolerance"
+
 -- | The result of an instant deposit, mint, withdrawal or redemption.
 data VaultActionResult = VaultActionResult with
     assets : Decimal
@@ -215,15 +232,17 @@ data AsyncView = AsyncView with
       -- ^ The vault's request pricing, request fee, fill order and request
       -- deadline, under `requestPricingKey`, `requestFeeKey`, `fillOrderKey`
       -- and `requestDeadlineKey`, its minimum request under `minRequestKey`,
-      -- and any extensions specific to the vault.
+      -- its longest request horizon under `maxRequestHorizonKey`, and any
+      -- extensions specific to the vault.
   deriving (Show, Eq, Serializable)
 
--- | The `AsyncView` metadata key saying when a request's rate is struck. Free
--- text; recommended values are `"period-close"`, the first price whose
--- `validFrom` is at or after the request's `requestedBefore`, or the price when
--- it is filled if that is worse for the requester, and `"fulfilment"`, the
--- price when it is filled. A vault MUST set it, and MUST NOT strike a request's
--- rate when the request is made.
+-- | The `AsyncView` metadata key saying when a request is priced. Free text;
+-- recommended values are `"period-close"`, the first price whose `validFrom` is
+-- at or after the request's `requestedBefore`, or the price when it is filled
+-- if that is worse for the requester, and `"fulfilment"`, the price when it is
+-- filled, which MUST be one whose `validFrom` is at or after the request's
+-- `requestedBefore`. A vault MUST set it, and MUST NOT price a request when it
+-- is made.
 requestPricingKey : Text
 requestPricingKey = "canton-vault/request-pricing"
 
@@ -259,6 +278,15 @@ minRequestKey = "canton-vault/min-request"
 requestDeadlineKey : Text
 requestDeadlineKey = "canton-vault/request-deadline"
 
+-- | The `AsyncView` metadata key giving the longest a request's
+-- `requestedBefore` may be after its `requestedAt`, in whole seconds, such as
+-- `"604800"`. A vault MUST set it, and MUST fail a request whose
+-- `requestedBefore` is later than its `requestedAt` plus it. Since
+-- `requestedAt` cannot be after the ledger time, this bounds every request's
+-- deadline by the horizon plus `settlementDeadlineWindow` from when it is made.
+maxRequestHorizonKey : Text
+maxRequestHorizonKey = "canton-vault/max-request-horizon"
+
 --
 -- Vault
 ---------
@@ -274,7 +302,8 @@ requestDeadlineKey = "canton-vault/request-deadline"
 --
 -- Every read method and instant action names a `VaultPrice`, and prices at it.
 -- A vault MUST fail if the price is not one it published for itself, with its
--- `vaultRegistrar` and `vaultId`.
+-- `vaultRegistrar` and `vaultId`. The price's view alone does not show this,
+-- since anyone can write a contract with the same view.
 --
 -- The read methods run on-ledger, and MUST agree with the published views: a
 -- reader computing from the vault's view and the price's gets the figures they
@@ -283,8 +312,9 @@ requestDeadlineKey = "canton-vault/request-deadline"
 -- MUST fail.
 --
 -- With `S` the price's `totalShares` plus the view's `virtualShares`, and `A`
--- the price's `totalAssets` accrued to the evaluation time plus the view's
--- `virtualAssets`, the read methods MUST return, each product and quotient
+-- the price's `totalAssets` accrued to the evaluation time (for an instant
+-- action, the time it names under `accrualTimeKey`, if any; otherwise the
+-- ledger time) plus the view's `virtualAssets`, the read methods MUST return, each product and quotient
 -- exact before it is rounded to 10 decimals in the direction named:
 --
 -- * `convertToShares a = down (a * S / A)`, `convertToAssets s = down (s * A / S)`
@@ -295,6 +325,12 @@ requestDeadlineKey = "canton-vault/request-deadline"
 --
 -- where `net f x = x - up (x * f / 10000)` and `gross f x` is the least `g`, in
 -- steps of 10^-10, with `net f g >= x`.
+--
+-- A read method or instant action MUST NOT fail from arithmetic overflow while
+-- `totalAssets`, `totalShares`, `virtualAssets`, `virtualShares` and the amount
+-- it is given are each below `10^18`, unless what it returns doesn't fit a
+-- `Decimal`; computing each product exactly needs more digits than a `Decimal`
+-- holds.
 --
 -- Accounts are the token standard's. A vault MUST refuse an account with no
 -- owner, which the token standard reserves for the instrument admin. A vault
@@ -575,9 +611,10 @@ interface Vault where
 -- `VaultView`; every read method and instant action names it.
 --
 -- A vault's prices MUST NOT overlap: at no time are two of them valid, from
--- their `validFrom` to their `validUntil`. A vault MUST publish each price as
--- a contract of its own, so that publishing it leaves the vault contract,
--- which actions and requests are made on, untouched.
+-- their `validFrom` to their `validUntil`. A price the vault withdraws before
+-- its `validUntil` stops being valid when it is withdrawn. A vault MUST publish
+-- each price as a contract of its own, so that publishing it leaves the vault
+-- contract, which actions and requests are made on, untouched.
 interface VaultPrice where
   viewtype VaultPriceView
 

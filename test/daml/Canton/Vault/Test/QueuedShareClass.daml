@@ -50,7 +50,7 @@ setupQueuedClass = do
       settlementDeadlineWindow = QD.window; paused = False; minRequest = None; terms = QD.openTerms
       underlyingTransferFactory = toInterfaceContractId usd.rulesCid
       underlyingFactories = QD.factoriesOf usd; shareFactories = QD.factoriesOf shares
-      pricing; priceLimits = generousLimits
+      pricing; priceLimits = generousLimits; accrualTolerance = hours 1
   depositPrice <- submit (actAs [registrar, usdCustodian]) do
     createCmd (firstPrice "class-usd" registrar usdCustodian [venue] 0.0 0.0 None now until)
   redeemCid <- submit (actAs [registrar, cadCustodian]) do
@@ -61,7 +61,7 @@ setupQueuedClass = do
       settlementDeadlineWindow = QR.window; paused = False; minRequest = None; terms = QR.openTerms
       underlyingTransferFactory = toInterfaceContractId cad.rulesCid
       underlyingFactories = QR.factoriesOf cad; shareFactories = QR.factoriesOf shares
-      pricing; priceLimits = generousLimits; fillOrder = "discretionary"
+      pricing; priceLimits = generousLimits; fillOrder = "discretionary"; accrualTolerance = hours 1
   redeemPrice <- submit (actAs [registrar, cadCustodian]) do
     createCmd (firstPrice "class-cad" registrar cadCustodian [venue] 0.0 0.0 None now until)
   classCid <- submit (actAs [registrar, usdCustodian, cadCustodian]) do

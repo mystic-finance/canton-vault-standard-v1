@@ -13,17 +13,40 @@ ulp = 0.0000000001
 
 -- | `a * b / c` taken exactly, then rounded down to 10 decimals.
 down : Decimal -> Decimal -> Decimal -> Decimal
-down a b c =
-  let p = N.mul @20 a b
-      r = N.div @10 p c
-  in if N.mul @20 r c > p then r - ulp else r
+down = exactly False
 
 -- | `a * b / c` taken exactly, then rounded up to 10 decimals.
 up : Decimal -> Decimal -> Decimal -> Decimal
-up a b c =
-  let p = N.mul @20 a b
-      r = N.div @10 p c
-  in if N.mul @20 r c < p then r + ulp else r
+up = exactly True
+
+-- | In whole 10^-10 units, one digit of `b` in 10^8 at a time, so operands below 10^18 fit.
+exactly : Bool -> Decimal -> Decimal -> Decimal -> Decimal
+exactly roundUp a b c =
+  let units x = N.mul @0 (abs x) (10000000000.0 : Decimal)
+      (ua, uc) = (units a, units c)
+      step (q, r) d = let (q', r') = divRem (N.mul @0 r base + N.mul @0 ua d) uc in (N.mul @0 q base + q', r')
+      (q, r) = foldl step (zero, zero) (digits (units b) [])
+      negative = ((a < 0.0) /= (b < 0.0)) /= (c < 0.0)
+      n = if negative == roundUp || r == zero then q else q + one
+  in N.mul @10 (if negative then negate n else n) ulp
+
+zero : Numeric 0
+zero = intToNumeric 0
+
+one : Numeric 0
+one = intToNumeric 1
+
+base : Numeric 0
+base = intToNumeric 100000000
+
+divRem : Numeric 0 -> Numeric 0 -> (Numeric 0, Numeric 0)
+divRem x d =
+  let q0 = N.div @0 x d
+      q = if N.mul @0 q0 d > x then q0 - one else q0
+  in (q, x - N.mul @0 q d)
+
+digits : Numeric 0 -> [Numeric 0] -> [Numeric 0]
+digits x acc = if x == zero then acc else let (q, d) = divRem x base in digits q (d :: acc)
 
 net : Int -> Decimal -> Decimal
 net fee x = x - up x (intToDecimal fee) 10000.0
@@ -52,11 +75,11 @@ data Quote = Quote with
 -- | The price's `totalAssets` accrued to `t`, as `Accrual` states.
 accrued : VaultPriceView -> Time -> Decimal
 accrued p t =
-  let dt = intToDecimal (convertRelTimeToMicroseconds (subTime t p.rate.asOf)) / 1000000.0
-  in if dt <= 0.0 then p.totalAssets else case p.rate.accrual of
+  let us = intToDecimal (convertRelTimeToMicroseconds (subTime t p.rate.asOf))
+  in if us <= 0.0 then p.totalAssets else case p.rate.accrual of
     None -> p.totalAssets
-    Some (AccrualSimple with ratePerSecond) -> p.totalAssets * (1.0 + ratePerSecond * dt)
-    Some (AccrualCompounding with ratePerSecond) -> p.totalAssets * exp (ratePerSecond * dt)
+    Some (AccrualSimple with ratePerYear) -> p.totalAssets * (1.0 + ratePerYear * us / 31536000000000.0)
+    Some (AccrualCompounding with ratePerYear) -> p.totalAssets * exp (ratePerYear * us / 31536000000000.0)
 
 -- | Every path quoted from the views at `t`, for `assets` in and `shares` out.
 quote : VaultView -> VaultPriceView -> Time -> Decimal -> Decimal -> Quote

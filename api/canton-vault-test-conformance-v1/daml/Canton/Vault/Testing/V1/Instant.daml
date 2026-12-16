@@ -5,10 +5,13 @@ import DA.Action (unless, when)
 import DA.Assert ((===))
 import DA.Foldable (forA_)
 import DA.Optional (isSome)
-import DA.Time (addRelTime, convertMicrosecondsToRelTime, convertRelTimeToMicroseconds, days, subTime)
+import DA.Text (parseInt)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, convertMicrosecondsToRelTime, convertRelTimeToMicroseconds, days, seconds, subTime)
 import Daml.Script
 
 import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.MetadataV1
 
 import Canton.Api.Vault.V1
 import Canton.Vault.Testing.V1.Flow
@@ -203,9 +206,9 @@ lockedSharesAreNotRedeemed h = withHistory h plainConfig 61 $ \d -> case d.lockS
 -- | Accruing rates, simple and compounding, one with fees.
 accrualConfigs : [VaultConfig]
 accrualConfigs =
-  [ plainConfig with accrual = Some (AccrualSimple with ratePerSecond = 0.000001)
+  [ plainConfig with accrual = Some (AccrualSimple with ratePerYear = 31.536)
   , plainConfig with depositFeeBps = 30; mintFeeBps = 30; withdrawFeeBps = 250; redeemFeeBps = 250
-                     accrual = Some (AccrualCompounding with ratePerSecond = 0.0000003) ]
+                     accrual = Some (AccrualCompounding with ratePerYear = 9.4608) ]
 
 -- | A wallet quotes every path from the view alone, by the formulas `Vault` states, midway through the period.
 viewQuotesEveryPath : Harness -> Script ()
@@ -231,6 +234,68 @@ viewQuotesEveryPath h = forA_ [(s, c) | s <- seeds 2, c <- feeConfigs <> accrual
           case q.withdraw of
             Some w -> readVault d (PreviewWithdraw x) noArgs >>= (=== w)
             None -> refused "previewWithdraw at a full fee" =<< tryRead d (PreviewWithdraw x) noArgs
+
+-- | Totals and amounts just under `10^18` are quoted, previewed and acted on without overflow.
+largeAmountsDoNotOverflow : Harness -> Script ()
+largeAmountsDoNotOverflow h = forA_ (take 2 feeConfigs) $ \config -> do
+  found <- h.deploy config
+  case found of
+    None -> skip (h.name <> " offers no vault with " <> show config)
+    Some d -> do
+      alice <- allocateParty "alice"
+      let me = basic alice
+          big = 900000000000000000.0
+          x = 990000000000000000.0
+      enter d alice "big" big
+      _ <- d.nextPeriod
+      v <- viewOf d
+      p <- priceViewOf d
+      t <- getTime
+      let q = quote v p t x x
+      readVault d (ConvertToShares x) noArgs >>= (=== q.toShares)
+      readVault d (ConvertToAssets x) noArgs >>= (=== q.toAssets)
+      unless (depositsQueued d) do
+        readVault d (PreviewDeposit x) noArgs >>= (=== q.deposit)
+        forA_ q.mint $ \m -> readVault d (PreviewMint x) noArgs >>= (=== m)
+      unless (redemptionsQueued d) do
+        readVault d (PreviewRedeem x) noArgs >>= (=== q.redeem)
+        forA_ q.withdraw $ \w -> readVault d (PreviewWithdraw x) noArgs >>= (=== w)
+        held <- sharesOf d alice me
+        expected <- readVault d (PreviewRedeem held) noArgs
+        r <- succeeded "redeeming a large holding" =<< perform d [alice] (Redeem held me me None)
+        r.assets === expected
+
+-- | An action on an accruing vault that names a time under `accrualTimeKey` is priced at that time, within the
+-- tolerance the view states, and refused before that time or after the tolerance.
+actionsArePricedAtTheTimeTheyName : Harness -> Script ()
+actionsArePricedAtTheTimeTheyName h = forA_ accrualConfigs $ \config -> withHistory h config 61 $ \d -> do
+  v <- viewOf d
+  tolerance <- case parseInt =<< TextMap.lookup accrualToleranceKey v.meta.values of
+    Some s -> pure s
+    None -> abort "a vault whose prices accrue states no whole-second accrual tolerance"
+  p <- priceViewOf d
+  alice <- allocateParty "alice"
+  let me = basic alice
+      named t ea = ea with context = (ea.context with values = TextMap.insert accrualTimeKey (AV_Time t) ea.context.values)
+  enter d alice "alice" 1000.0
+  d.fund alice 1000.0
+  t <- getTime
+  let left = convertRelTimeToMicroseconds (subTime p.validUntil t) / 2
+  passTime (convertMicrosecondsToRelTime (min left (convertRelTimeToMicroseconds (seconds tolerance) - 1)))
+  now <- getTime
+  let q = quote v p t 100.0 10.0
+      action | not (depositsQueued d) = Some (Deposit 100.0 me me None)
+             | not (redemptionsQueued d) = Some (Redeem 10.0 me me None)
+             | otherwise = None
+  unless (depositsQueued d) do
+    r <- succeeded "a deposit naming an earlier time" =<< performWith d [alice] (named t) (Deposit 100.0 me me None)
+    r.shares === q.deposit
+  unless (redemptionsQueued d) do
+    r <- succeeded "a redemption naming an earlier time" =<< performWith d [alice] (named t) (Redeem 10.0 me me None)
+    r.assets === q.redeem
+  forA_ action $ \a -> do
+    refused "an action naming a time after the ledger time" =<< performWith d [alice] (named (addRelTime now (seconds 1))) a
+    refused "an action naming a time the tolerance has passed" =<< performWith d [alice] (named (addRelTime now (seconds (negate tolerance)))) a
 
 -- | An action just past its caller's limit fails with `vaultSlippageExceeded` and moves nothing.
 slippageLimitsRefuseAndMoveNothing : Harness -> Script ()

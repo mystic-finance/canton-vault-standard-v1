@@ -24,11 +24,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.dpm/cache
-          key: dpm-${{ runner.os }}-${{ env.SDK_VERSION }}
+          key: dpm-${{ runner.os }}-${{ env.SDK_VERSION }}-v2
 
       - name: Install dpm
         run: |
-          curl -sSL https://get.digitalasset.com/install/install.sh | sh
+          curl -sSL https://get.digitalasset.com/install/install.sh | sh -s "$SDK_VERSION"
           echo "$HOME/.dpm/bin" >> "$GITHUB_PATH"
 
       - name: Install SDK

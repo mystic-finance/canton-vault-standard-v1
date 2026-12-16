@@ -73,7 +73,7 @@ setupFull redeemFeeBps minRequest = setupTerms 0 redeemFeeBps minRequest openTer
 
 -- | Terms that charge the view's fee at the fill and take a requester's earlier deadline.
 openTerms : R.RequestTerms
-openTerms = R.RequestTerms with feeByRule = False; requesterDeadline = True
+openTerms = R.RequestTerms with feeByRule = False; requesterDeadline = True; maxHorizon = days 30
 
 -- | The vault with the deposit and redemption fees, minimum and request terms given.
 setupTerms : Int -> Int -> Optional Decimal -> R.RequestTerms -> Script Env
@@ -105,7 +105,7 @@ setupTerms depositFeeBps redeemFeeBps minRequest terms = do
       underlyingFactories = factoriesOf usd
       shareFactories = factoriesOf shares
       pricing = PoolPricing
-      priceLimits = generousLimits
+      priceLimits = generousLimits; accrualTolerance = hours 1
       fillOrder = "discretionary"
   priceCid <- submit (actAs [registrar, custodian]) do
     createCmd (firstPrice vaultId registrar custodian [venue] 100.0 100.0 None now (addRelTime now (hours 1)))
@@ -263,8 +263,9 @@ bindAs : Env -> Party -> ContractId R.RequestAllocations -> ContractId V2.Alloca
 bindAs env party requestCid shareAllocation underlyingAllocation = do
   now <- current env
   vd <- vaultDisclosure now
-  trySubmit (actAs party <> discloseMany [vd, env.usd.disclosure, env.shares.disclosure]) do
-    exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_Bind with requestCid; shareAllocation; underlyingAllocation
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
+  fmap fst <$> trySubmit (actAs party <> discloseMany [vd, env.usd.disclosure, env.shares.disclosure]) do
+    exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_Bind with requestCid; shareAllocation; underlyingAllocation; labelBookCid
 
 -- | A request the vault recorded, with the allocations it binds.
 data Req = Req with
@@ -343,8 +344,10 @@ fulfilPricedTree env party pool requests prices = do
   poolDs <- forA pool $ \cid -> fromSome <$> queryDisclosure env.custodian cid
   vd <- queryDisclosure env.registrar now.vaultCid
   batch <- batchFor env requests
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
   trySubmitTree (actAs party <> discloseMany (optionalToList vd <> [env.usd.disclosure, env.shares.disclosure] <> locked <> poolDs)) do
     exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_Fulfil with
+      labelBookCid
       priceCid = toInterfaceContractId now.priceCid
       batch
       requestCids = map (.requestCid) requests
@@ -535,9 +538,10 @@ acceptedFundingIsReported = script do
   escrowed <- escrowAsRequested env r
   receiving <- receiptAsRequested env r
   vd <- vaultDisclosure env
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
   tree <- submitTree (actAs env.venue <> discloseMany [vd, env.usd.disclosure, env.shares.disclosure]) do
     exerciseCmd env.vaultCid R.ReferenceQueuedRedeemVault_Bind with
-      requestCid = cid; shareAllocation = escrowed; underlyingAllocation = receiving
+      requestCid = cid; shareAllocation = escrowed; underlyingAllocation = receiving; labelBookCid
   reported tree === [RedeemRequested with request = RequestRef rid "r1"; shares = 40.0; deadline = fromSome r.escrow.settlementDeadline]
   map (.observers) (vaultReports tree) === [[env.alice, bob, env.venue]]
 
@@ -938,9 +942,10 @@ providerAccountReceiverIsPaid = script do
   locked <- lockedTokens env.shares [req.shareAllocation]
   pool <- map fst <$> heldBy env (usdId env) env.custodian
   poolDs <- forA pool $ \cid -> fromSome <$> queryDisclosure env.custodian cid
-  Right () <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked <> poolDs)) do
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
+  Right _ <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked <> poolDs)) do
     exerciseCmd next.vaultCid R.ReferenceQueuedRedeemVault_Fulfil with
-      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []
+      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []; labelBookCid
       poolHoldingCids = map toInterfaceContractId pool
       heldHoldingCids = []; feeBps = None
       underlyingExtraArgs = args; shareExtraArgs = tokenArgs env.shares
@@ -972,9 +977,10 @@ providerAccountSharesAreRedeemed = script do
   locked <- lockedTokens env.shares [req.shareAllocation]
   pool <- map fst <$> heldBy env (usdId env) env.custodian
   poolDs <- forA pool $ \cid -> fromSome <$> queryDisclosure env.custodian cid
-  Right () <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked <> poolDs)) do
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
+  Right _ <- trySubmit (actAs env.venue <> discloseMany ([env.usd.disclosure, env.shares.disclosure, cfgD] <> locked <> poolDs)) do
     exerciseCmd next.vaultCid R.ReferenceQueuedRedeemVault_Fulfil with
-      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []
+      priceCid = toInterfaceContractId next.priceCid; batch = "b1"; requestCids = [req.requestCid]; priceCids = []; labelBookCid
       poolHoldingCids = map toInterfaceContractId pool
       heldHoldingCids = []; feeBps = None
       underlyingExtraArgs = tokenArgs env.usd; shareExtraArgs = args
@@ -1107,17 +1113,27 @@ requestsOf env party label = do
   pure [ Req with requestCid = cid; shareAllocation = r.shareAllocation; underlyingAllocation = r.underlyingAllocation
        | (cid, r) <- held, r.vaultId == env.vaultId, r.label == label ]
 
--- | Two requests under one label would collide when settled, so a batch holding both is refused; apart, each goes through.
-aBatchRepeatingALabelIsRefused : Script ()
-aBatchRepeatingALabelIsRefused = script do
+-- | A label is taken while the requester's request under it is open, and free once it is filled.
+aLabelInUseIsRefused : Script ()
+aLabelInUseIsRefused = script do
   env <- setup
-  _ <- queueRequest env env.alice "same" 10.0
-  _ <- queueRequest env env.alice "same" 20.0
-  [a, b] <- requestsOf env env.alice "same"
-  failsWith "each request in the batch has its own label" =<< fulfilAs env env.venue [a, b]
-  Right () <- fulfilAs env env.venue [a]
-  Right () <- fulfilAs env env.venue [b]
-  unlocked env (usdId env) env.alice >>= (=== 30.0)
+  (_, first) <- queueRequest env env.alice "same" 10.0
+  Right _ <- requestTerms env env.alice "same" 20.0 env.alice None
+  (cid, r) <- published env env.alice "same"
+  escrowed <- escrowAsRequested env r
+  receiving <- receiptAsRequested env r
+  failsWith "the requester has no open request with the label" =<< bindAs env env.venue cid escrowed receiving
+  bob <- allocateParty "bob"
+  _ <- holdingOf bob env.registrar (sharesId env) 5.0
+  (_, theirs) <- queueRequest env bob "same" 5.0
+  Right () <- fulfilAs env env.venue [first, theirs]
+  Right _ <- requestTerms env env.alice "same" 30.0 env.alice None
+  open <- query @R.RequestAllocations env.alice
+  [(again, r')] <- pure [(c, x) | (c, x) <- open, x.label == "same", x.amount == 30.0]
+  escrowed' <- escrowAsRequested env r'
+  receiving' <- receiptAsRequested env r'
+  Right _ <- bindAs env env.venue again escrowed' receiving'
+  unlocked env (usdId env) env.alice >>= (=== 10.0)
 
 emptyFulfilmentIsRefused : Script ()
 emptyFulfilmentIsRefused = script do
@@ -1243,8 +1259,10 @@ rejectTreeAs env party requests reason = do
   now <- current env
   vd <- vaultDisclosure now
   locked <- lockedTokens env.shares (map (.shareAllocation) requests)
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
   trySubmitTree (actAs party <> discloseMany ([vd, env.shares.disclosure] <> locked)) do
     exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_Reject with
+      labelBookCid
       requestCids = map (.requestCid) requests
       reason
       shareExtraArgs = tokenArgs env.shares

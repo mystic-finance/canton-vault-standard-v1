@@ -5,7 +5,7 @@ import DA.Foldable (forA_)
 import DA.List (dedup, unique)
 import DA.Optional (fromOptional, isNone, isSome, listToOptional, optionalToList)
 import DA.TextMap qualified as TextMap
-import DA.Time (RelTime, addRelTime, isLedgerTimeLT, seconds)
+import DA.Time (RelTime, addRelTime, convertRelTimeToMicroseconds, isLedgerTimeGE, isLedgerTimeLT, seconds)
 
 import Canton.Api.Vault.V1
 import Canton.Vault.Delegation.V1
@@ -221,6 +221,8 @@ template ReferenceVault
       -- ^ The registry's transfer factory, the only one the vault transfers through.
     priceLimits : PriceLimits
       -- ^ How far a roll may move the price on the registrar's word alone.
+    accrualTolerance : RelTime
+      -- ^ How long after the time an instant action names it may still be priced at it.
   where
     signatory vaultRegistrar, custodianOwner custodian
 
@@ -245,7 +247,7 @@ template ReferenceVault
         mintFeeBps = depositFeeBps
         withdrawFeeBps = redeemFeeBps
         redeemFeeBps
-        meta = emptyMetadata
+        meta = Metadata with values = TextMap.fromList [(accrualToleranceKey, show (toleranceSeconds this))]
 
       convertToShares priceCid assets = do
         p <- priceOf this priceCid
@@ -333,7 +335,7 @@ template ReferenceVault
         requirePeriodOpen p
         require "vault is not paused" (not paused)
         require "deposit within cap" (arg.assets <= fromOptional uncapped depositCap)
-        assets' <- currentAssets p
+        assets' <- actionAssets this p arg.extraArgs
         let net = deductFeeBps depositFeeBps arg.assets
             shares = assetsToShares p.totalShares assets' net
         require "deposit mints a positive number of shares" (shares > 0.0)
@@ -359,7 +361,7 @@ template ReferenceVault
         require "vault is not paused" (not paused)
         require "mint is positive" (arg.shares > 0.0)
         requireMintable this
-        assets' <- currentAssets p
+        assets' <- actionAssets this p arg.extraArgs
         let cost = sharesToAssetsUp p.totalShares assets' arg.shares
             assets = grossUpFeeBps depositFeeBps cost
         require "mint within cap" (assets <= fromOptional uncapped depositCap)
@@ -383,7 +385,7 @@ template ReferenceVault
         requirePeriodOpen p
         require "withdrawal is positive" (arg.assets > 0.0)
         requireWithdrawable this
-        assets' <- currentAssets p
+        assets' <- actionAssets this p arg.extraArgs
         let gross = grossUpFeeBps redeemFeeBps arg.assets
             shares = assetsToSharesUp p.totalShares assets' gross
         checkMaxSharesIn arg.maxSharesIn shares
@@ -405,7 +407,7 @@ template ReferenceVault
         p <- priceOf this arg.priceCid
         requirePeriodOpen p
         require "redemption is positive" (arg.shares > 0.0)
-        assets' <- currentAssets p
+        assets' <- actionAssets this p arg.extraArgs
         let gross = sharesToAssets p.totalShares assets' arg.shares
             assets = deductFeeBps redeemFeeBps gross
         require "redemption returns a positive amount" (assets > 0.0)
@@ -636,6 +638,24 @@ currentAssets price = case price.rate.accrual of
   Some _ -> do
     now <- getTime
     pure (accrue price.rate.accrual price.totalAssets price.rate.asOf now)
+
+-- | The pool's value at the time an instant action names, within the vault's tolerance, or now.
+actionAssets : ReferenceVault -> ReferencePrice -> ExtraArgs -> Update Decimal
+actionAssets vault price extraArgs = case TextMap.lookup accrualTimeKey extraArgs.context.values of
+  None -> currentAssets price
+  Some (AV_Time t)
+    | isNone price.rate.accrual -> pure price.totalAssets
+    | otherwise -> do
+      reached <- isLedgerTimeGE t
+      require "the action's accrual time is not after the ledger time" reached
+      within <- isLedgerTimeLT (addRelTime t (seconds (toleranceSeconds vault)))
+      require "the action is submitted within the vault's accrual tolerance" within
+      pure (accrue price.rate.accrual price.totalAssets price.rate.asOf t)
+  Some v -> fail ("Failed to decode the accrual time under '" <> accrualTimeKey <> "': " <> show v)
+
+-- | The tolerance in the whole seconds the vault publishes.
+toleranceSeconds : ReferenceVault -> Int
+toleranceSeconds vault = convertRelTimeToMicroseconds vault.accrualTolerance / 1000000
 
 -- | The authorization a delegate names, when the actors do not include the account's own parties.
 delegation : [Party] -> V2.Account -> ExtraArgs -> Update (Optional (ContractId VaultDelegateAuth))

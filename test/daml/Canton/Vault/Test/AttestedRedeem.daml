@@ -84,8 +84,10 @@ fillTree env requests = do
   vd <- queryDisclosure env.registrar now.vaultCid
   prices <- pricesOf env
   batch <- batchFor env requests
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
   trySubmitTree (actAs env.venue <> discloseMany (optionalToList vd <> [env.usd.disclosure, env.shares.disclosure] <> locked <> poolDs <> heldDs)) do
     exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_Fulfil with
+      labelBookCid
       priceCid = toInterfaceContractId now.priceCid
       batch
       requestCids = map (.requestCid) requests
@@ -110,11 +112,13 @@ reclaimFrom : Env -> ContractId R.ReferenceQueuedRedeemVault -> Optional Disclos
 reclaimFrom env vaultCid vd party owner label req = do
   held <- map fst <$> heldShares env
   heldDs <- forA held $ \cid -> fromSome <$> queryDisclosure env.registrar cid
+  (book, bookD) <- labelBook env.registrar env.vaultId [env.venue]
   let args = tokenArgs env.shares
       named = TextMap.fromList
         [ (R.redeemRequestsKey, AV_List [AV_ContractId (toAnyContractId req.requestCid)])
-        , (shareHoldingsKey, AV_List (map (AV_ContractId . toAnyContractId) held)) ]
-  trySubmitTree (actAs party <> discloseMany (optionalToList vd <> [env.shares.disclosure] <> heldDs)) do
+        , (shareHoldingsKey, AV_List (map (AV_ContractId . toAnyContractId) held))
+        , (R.labelBookKey, AV_List [AV_ContractId (toAnyContractId book)]) ]
+  trySubmitTree (actAs party <> discloseMany (optionalToList vd <> [env.shares.disclosure, bookD] <> heldDs)) do
     exerciseCmd (toInterfaceContractId @VaultAsyncRedeem vaultCid) Vault_ReclaimRedeem with
       label; owner; actors = [party]
       extraArgs = args with context = args.context with values = TextMap.union named args.context.values
@@ -260,6 +264,21 @@ ownerReclaimsTheHeldRest = script do
   heldShares env >>= (=== []) . map snd
   query @R.QueuedRedeemRequest env.alice >>= (=== []) . map snd
 
+-- | A held rest keeps its label past the deadline, until the owner reclaims it.
+aHeldRestKeepsItsLabelUntilReclaimed : Script ()
+aHeldRestKeepsItsLabelUntilReclaimed = script do
+  (env, _, rest) <- partlyFilled
+  passTime (window + days 1)
+  _ <- holdingOf env.alice env.registrar (sharesId env) 10.0
+  Right _ <- requestTerms env env.alice "r1" 10.0 env.alice None
+  (cid, r) <- published env env.alice "r1"
+  escrowed <- escrowAsRequested env r
+  receiving <- receiptAsRequested env r
+  failsWith "the requester has no open request with the label" =<< bindAs env env.venue cid escrowed receiving
+  Right _ <- reclaimAs env env.alice rest
+  Right _ <- bindAs env env.venue cid escrowed receiving
+  pure ()
+
 -- | Only a request filled in part has shares held to reclaim; a live escrow is the owner's to withdraw.
 onlyAHeldRequestIsReclaimed : Script ()
 onlyAHeldRequestIsReclaimed = script do
@@ -277,9 +296,11 @@ heldRestIsNotDroppedOrRejected = script do
       exerciseCmd rest.requestCid R.QueuedRedeemRequest_Archive with actor
   now <- current env
   vd <- queryDisclosure env.registrar now.vaultCid
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
   failsWith "a request filled in part is returned by its owner's reclaim" =<<
     trySubmit (actAs env.venue <> discloseMany (optionalToList vd <> [env.shares.disclosure])) do
       exerciseCmd now.vaultCid R.ReferenceQueuedRedeemVault_Reject with
+        labelBookCid
         requestCids = [rest.requestCid]; reason = "receiver blocked"; shareExtraArgs = tokenArgs env.shares
 
 -- | A reclaim through another vault, even one under the same registrar, is refused.

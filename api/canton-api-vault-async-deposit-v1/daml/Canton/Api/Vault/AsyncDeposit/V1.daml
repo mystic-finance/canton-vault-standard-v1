@@ -21,8 +21,9 @@ import Canton.Api.Vault.V1
 -- and the escrow's settlement deadline MUST be the request's deadline, after
 -- which the requester can withdraw it. A vault MUST NOT accept a request's
 -- funding at or after its `requestedBefore`, so no one funds a request knowing
--- its price. A vault SHOULD settle only allocations created by the
--- registry of the instrument each moves.
+-- its price. A vault MUST settle only allocations created by the registry of
+-- the instrument each moves, since a contract a user writes can copy a real
+-- allocation's view.
 --
 -- A vault may fill a request in parts. It MUST NOT fill a part for fewer shares
 -- than that part's share of the requester's minimum, and once the request's
@@ -54,9 +55,10 @@ interface VaultAsyncDeposit requires Vault where
     -- `receiver` at the rate the vault's request pricing gives it.
     with
       label : Text
-        -- ^ The requester's label for the request, which the vault's events
-        -- name it by. Requesters SHOULD keep it unique among their open
-        -- requests.
+        -- ^ The requester's label for the request, which the vault's events and
+        -- reclaims name it by. It MUST be unique among the requester's open
+        -- requests in this direction: a vault MUST refuse a request, or its
+        -- funding, whose label one of them already has.
       assets : Decimal
         -- ^ The units of the underlying to deposit.
       sender : Account
@@ -74,7 +76,8 @@ interface VaultAsyncDeposit requires Vault where
         -- ^ The time the request must be made and funded by; under
         -- `period-close` pricing, the request is priced at the first price
         -- whose `validFrom` is at or after it. Implementations MUST fail at or
-        -- after it.
+        -- after it, and MUST fail if it is later than `requestedAt` plus the
+        -- vault's `maxRequestHorizonKey`.
       deadline : Optional Time
         -- ^ The requester's deadline, or `None` for `requestedBefore` plus the
         -- vault's `settlementDeadlineWindow`. Implementations MUST fail one

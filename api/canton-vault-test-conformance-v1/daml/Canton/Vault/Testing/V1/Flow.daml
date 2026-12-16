@@ -49,6 +49,14 @@ performAt d priceCid extra actors action = do
   v <- d.vault
   trySubmit (actAs actors <> discloseMany (p.disclosures <> extra)) (command v priceCid actors p.extraArgs action)
 
+-- | An action with its context changed as given, at the vault's current price.
+performWith : Deployment -> [Party] -> (ExtraArgs -> ExtraArgs) -> Step -> Script (Either SubmitError VaultActionResult)
+performWith d actors change action = do
+  p <- contextFor d action
+  v <- d.vault
+  priceCid <- d.price
+  trySubmit (actAs actors <> discloseMany p.disclosures) (command v priceCid actors (change p.extraArgs) action)
+
 performTree : Deployment -> [Party] -> Step -> Script (Either SubmitError (VaultActionResult, TransactionTree))
 performTree d actors action = do
   p <- contextFor d action

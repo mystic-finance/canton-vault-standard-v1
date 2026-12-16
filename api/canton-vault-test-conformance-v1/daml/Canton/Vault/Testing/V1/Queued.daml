@@ -7,7 +7,7 @@ import DA.Either (isLeft)
 import DA.Foldable (forA_)
 import DA.List (dedup, head)
 import DA.Optional (isSome)
-import DA.Text (parseDecimal)
+import DA.Text (parseDecimal, parseInt)
 import DA.TextMap qualified as TextMap
 import DA.Time (addRelTime, microseconds, seconds)
 import Daml.Script
@@ -176,6 +176,35 @@ requestsBelowTheMinimumAreRefused h = eachQueuedDirectionOf (plainConfig with mi
   (parseDecimal =<< TextMap.lookup minRequestKey async.meta.values) === Some 10.0
   refused "a request below the minimum" =<< requestIn d deposits alice alice "below" (10.0 - ulp) None
   () <$ (succeeded "a request of the minimum" =<< requestIn d deposits alice alice "minimum" 10.0 None)
+
+-- | A queued vault states its request horizon, and refuses a request whose `requestedBefore` is further than that
+-- from its `requestedAt`.
+requestsBeyondTheHorizonAreRefused : Harness -> Script ()
+requestsBeyondTheHorizonAreRefused h = eachQueuedDirection h $ \d _ deposits -> do
+  alice <- allocateParty "alice"
+  provide d deposits alice 20.0
+  async <- asyncViewOf d deposits
+  horizon <- case parseInt =<< TextMap.lookup maxRequestHorizonKey async.meta.values of
+    Some s -> pure s
+    None -> abort "the async view states no whole-second request horizon"
+  base <- walletTimes d
+  let beyond = addRelTime base.requestedAt (seconds horizon + microseconds 1)
+  refused "a request past the horizon" =<< requestInAt d deposits (base with requestedBefore = beyond) alice alice "far" 10.0 None
+
+-- | A vault refuses a request, or its funding, under a label one of the requester's open requests in the direction
+-- already has; the same request under another label is funded.
+labelsAreUniqueAmongOpenRequests : Harness -> Script ()
+labelsAreUniqueAmongOpenRequests h = eachQueuedDirection h $ \d q deposits -> do
+  alice <- allocateParty "alice"
+  provide d deposits alice 30.0
+  first <- succeeded "a request" =<< requestIn d deposits alice alice "same" 10.0 None
+  _ <- fundRequest q first
+  second <- requestIn d deposits alice alice "same" 10.0 None
+  case second of
+    Left _ -> pure ()
+    Right r -> refused "funding a request under a label an open request has" =<< tryFundRequest q r
+  other <- succeeded "a request" =<< requestIn d deposits alice alice "other" 10.0 None
+  () <$ (succeeded "funding a request under its own label" =<< tryFundRequest q other)
 
 -- | A vault refuses a request's funding at or after its `requestedBefore`, so no one funds a request knowing its price.
 requestsAreFundedBeforeTheirRequestedBefore : Harness -> Script ()

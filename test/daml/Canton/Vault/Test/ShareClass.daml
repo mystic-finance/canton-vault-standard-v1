@@ -51,7 +51,7 @@ setupClassLimited limits = do
             depositFeeBps = 0; redeemFeeBps = 0; depositCap = None; paused = False
             underlyingTransferFactory = toInterfaceContractId registryTemplateCid
             pricing = ClassPricing with classId = "class-1"
-            priceLimits = limits
+            priceLimits = limits; accrualTolerance = hours 1
         priceCid <- submit (actAs [registrar, custodian]) do
           createCmd (firstPrice vaultId registrar custodian [] 0.0 0.0 None now (addRelTime now (hours 1)))
         pure Fixture with
@@ -177,7 +177,7 @@ aMemberPricedOtherwiseIsNotOpened = script do
       vaultId = "solo"; vaultRegistrar = registrar; custodian = basicAccount custodian
       underlyingInstrument = c.cad.underlying; shareInstrument = (c.cad.shares with id = "solo")
       depositFeeBps = 0; redeemFeeBps = 0; depositCap = None; paused = False
-      underlyingTransferFactory = c.cad.registryCid; pricing = PoolPricing; priceLimits = wideLimits
+      underlyingTransferFactory = c.cad.registryCid; pricing = PoolPricing; priceLimits = wideLimits; accrualTolerance = hours 1
   soloPrice <- submit (actAs [registrar, custodian]) do
     createCmd (firstPrice "solo" registrar custodian [] 0.0 0.0 None now (addRelTime now (hours 1)))
   classCid <- submit (actAs [registrar, c.usd.custodian, custodian]) do
@@ -192,7 +192,7 @@ aMemberPricedOtherwiseIsNotOpened = script do
 -- | Members whose prices disagree on the shares or the accrual are not opened, as their next prices would too.
 membersAgreeOnTheSharesAndAccrual : Script ()
 membersAgreeOnTheSharesAndAccrual = script do
-  forA_ [(5.0, None), (0.0, Some (AccrualSimple with ratePerSecond = 0.000000001))] $ \(shares, accrual) -> do
+  forA_ [(5.0, None), (0.0, Some (AccrualSimple with ratePerYear = 0.031536))] $ \(shares, accrual) -> do
     c <- setupClass
     let registrar = c.usd.registrar
         custodian = c.cad.custodian

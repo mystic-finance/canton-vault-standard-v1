@@ -10,33 +10,73 @@ import Canton.Api.Vault.V1
 ulp : Decimal
 ulp = 0.0000000001
 
--- The product is held at twenty decimals so only the division rounds; 10^18 and above fail.
+-- | `a * b / c`, exact before it rounds down to 10 decimals; fails only if the result does not fit.
 mulDivDown : Decimal -> Decimal -> Decimal -> Decimal
-mulDivDown a b c =
-  let p = N.mul @20 a b
-      r = N.div @10 p c
-  in if N.mul @20 r c > p then r - ulp else r
+mulDivDown = mulDiv False
 
 mulDivUp : Decimal -> Decimal -> Decimal -> Decimal
-mulDivUp a b c =
-  let p = N.mul @20 a b
-      r = N.div @10 p c
-  in if N.mul @20 r c < p then r + ulp else r
+mulDivUp = mulDiv True
+
+mulDiv : Bool -> Decimal -> Decimal -> Decimal -> Decimal
+mulDiv roundUp a b c =
+  let (q, r) = mulDivRem (units (abs a)) (units (abs b)) (units (abs c))
+      negative = ((a < 0.0) /= (b < 0.0)) /= (c < 0.0)
+      n = if negative == roundUp || r == zero then q else q + one
+  in N.mul @10 (if negative then negate n else n) ulp
+
+-- A decimal as a whole number of 10^-10 units.
+units : Decimal -> Numeric 0
+units x = N.mul @0 x (10000000000.0 : Decimal)
+
+zero : Numeric 0
+zero = intToNumeric 0
+
+one : Numeric 0
+one = intToNumeric 1
+
+-- Small enough that `r * base + a * digit` fits a Numeric's 38 digits for operands below 10^28.
+base : Numeric 0
+base = intToNumeric 100000000
+
+-- | Floor and remainder of `x / c`, for `x` not negative and `c` positive.
+divRem : Numeric 0 -> Numeric 0 -> (Numeric 0, Numeric 0)
+divRem x c =
+  let q0 = N.div @0 x c
+      q = if N.mul @0 q0 c > x then q0 - one else q0
+  in (q, x - N.mul @0 q c)
+
+-- | Floor and remainder of `a * b / c`, taking `b` one digit in `base` at a time.
+mulDivRem : Numeric 0 -> Numeric 0 -> Numeric 0 -> (Numeric 0, Numeric 0)
+mulDivRem a b c = foldl step (zero, zero) (digits b [])
+  where
+    step (q, r) d =
+      let (q', r') = divRem (N.mul @0 r base + N.mul @0 a d) c
+      in (N.mul @0 q base + q', r')
+
+-- | The digits of `x` in `base`, most significant first.
+digits : Numeric 0 -> [Numeric 0] -> [Numeric 0]
+digits x acc
+  | x == zero = acc
+  | otherwise = let (q, d) = divRem x base in digits q (d :: acc)
+
+-- | Microseconds in a 365-day year.
+microsPerYear : Decimal
+microsPerYear = 31536000000000.0
 
 elapsedSeconds : Time -> Time -> Decimal
 elapsedSeconds from to =
   intToDecimal (convertRelTimeToMicroseconds (subTime to from)) / 1000000.0
 
--- | Simple accrual is linear in elapsed time, compounding is continuous.
+-- | Simple accrual is linear in elapsed time, compounding is continuous, both at a yearly rate.
 accrue : Optional Accrual -> Decimal -> Time -> Time -> Decimal
 accrue accrual assets asOf now =
-  let dt = elapsedSeconds asOf now
-  in if dt <= 0.0
+  let us = intToDecimal (convertRelTimeToMicroseconds (subTime now asOf))
+  in if us <= 0.0
     then assets
     else case accrual of
       None -> assets
-      Some (AccrualSimple with ratePerSecond) -> assets * (1.0 + ratePerSecond * dt)
-      Some (AccrualCompounding with ratePerSecond) -> assets * exp (ratePerSecond * dt)
+      Some (AccrualSimple with ratePerYear) -> assets * (1.0 + ratePerYear * us / microsPerYear)
+      Some (AccrualCompounding with ratePerYear) -> assets * exp (ratePerYear * us / microsPerYear)
 
 -- | The smallest amount of shares and of assets, counted on top of the totals so a donation cannot profitably inflate
 -- the price.

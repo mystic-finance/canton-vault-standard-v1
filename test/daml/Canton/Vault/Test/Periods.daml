@@ -126,7 +126,7 @@ depositFeeAccruesToHolders = script do
 -- | A linear accrual raises the price as time passes inside a period.
 linearAccrualRaisesThePrice : Script ()
 linearAccrualRaisesThePrice = script do
-  f <- setupVaultWith 0 (Some (AccrualSimple with ratePerSecond = 0.00001))
+  f <- setupVaultWith 0 (Some (AccrualSimple with ratePerYear = 315.36))
 
   first <- deposit f f.priceCid f.alice 100.0
   rolled <- rollPeriod f f.priceCid
@@ -137,7 +137,7 @@ linearAccrualRaisesThePrice = script do
   passTime (hours 1)
   anHourLater <- convertShares f rolled first.shares
 
-  -- 0.001% per second over an hour is 3.6% on top.
+  -- 31536% a year over an hour is 3.6% on top.
   assertMsg ("expected growth, got " <> show atStart <> " then " <> show anHourLater)
     (anHourLater > atStart)
   assertMsg ("expected about 103.6, got " <> show anHourLater)
@@ -146,12 +146,12 @@ linearAccrualRaisesThePrice = script do
 -- | Compounding accrual outpaces linear over the same period.
 compoundingOutpacesLinear : Script ()
 compoundingOutpacesLinear = script do
-  let rate = 0.00001
-  linear <- setupVaultWith 0 (Some (AccrualSimple with ratePerSecond = rate))
+  let rate = 315.36
+  linear <- setupVaultWith 0 (Some (AccrualSimple with ratePerYear = rate))
   linearFirst <- deposit linear linear.priceCid linear.alice 100.0
   linearRolled <- rollPeriod linear linear.priceCid
 
-  compounding <- setupVaultWith 0 (Some (AccrualCompounding with ratePerSecond = rate))
+  compounding <- setupVaultWith 0 (Some (AccrualCompounding with ratePerYear = rate))
   compoundingFirst <- deposit compounding compounding.priceCid compounding.alice 100.0
   compoundingRolled <- rollPeriod compounding compounding.priceCid
 
@@ -346,7 +346,7 @@ feesOutsideRangeAreRejected = script do
         paused = False
         underlyingTransferFactory = f.registryCid
         pricing = PoolPricing
-        priceLimits = wideLimits
+        priceLimits = wideLimits; accrualTolerance = hours 1
   _ <- submit (actAs [f.registrar, f.custodian]) (mk 100)
   submitMustFail (actAs [f.registrar, f.custodian]) (mk (-100))
   submitMustFail (actAs [f.registrar, f.custodian]) (mk 10001)
@@ -368,7 +368,7 @@ shareInstrumentIsTheVaults = script do
         paused = False
         underlyingTransferFactory = f.registryCid
         pricing = PoolPricing
-        priceLimits = wideLimits
+        priceLimits = wideLimits; accrualTolerance = hours 1
   _ <- submit (actAs [f.registrar, f.custodian]) (mk (f.shares with id = "second"))
   -- Another vault's shares.
   submitMustFail (actAs [f.registrar, f.custodian]) (mk f.shares)

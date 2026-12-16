@@ -12,7 +12,7 @@ import Canton.Api.Vault.EventLog.V1
 import Canton.Vault.Reference.Queue qualified as Q
 import Canton.Vault.Reference.QueuedDeposit qualified as Q
 import Canton.Vault.Reference.QueuedRedeem qualified as R
-import Canton.Vault.Test.QueueSupport (failsWith, fakeAllocation)
+import Canton.Vault.Test.QueueSupport (failsWith, fakeAllocation, labelBook)
 import Canton.Vault.Test.QueuedDeposit qualified as QD
 import Canton.Vault.Test.QueuedRedeem qualified as QR
 import Canton.Vault.Test.Reports (vaultReports)
@@ -138,9 +138,10 @@ eventsReachTheAccountsProviders = script do
   (cid, r) <- QD.published env env.alice "r1"
   escrowed <- QD.allocateApproved env.usd env.alice bank args cfgD r.escrow r.settlement [toInterfaceContractId funds]
   receiving <- QD.authorizationAsRequested env r
+  (labelBookCid, _) <- labelBook env.registrar env.vaultId [env.venue]
   bound <- submitTree (actAs env.venue <> discloseMany [vd, env.usd.disclosure, env.shares.disclosure]) do
     exerciseCmd env.vaultCid Q.ReferenceQueuedDepositVault_Bind with
-      requestCid = cid; underlyingAllocation = escrowed; shareAllocation = receiving
+      requestCid = cid; underlyingAllocation = escrowed; shareAllocation = receiving; labelBookCid
   [(r.actors, r.observers) | r <- vaultReports bound] === [([env.venue], [env.alice, bank, env.venue])]
 
 -- | A deposit's receiver, not its requester, declines through the allocation request.

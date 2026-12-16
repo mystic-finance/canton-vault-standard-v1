@@ -60,7 +60,7 @@ onboard dec = do
         allocationFactory = toInterfaceContractId usdRules; settlementFactory = toInterfaceContractId usdRules
       shareFactories = Q.Factories with
         allocationFactory = toInterfaceContractId shareRules; settlementFactory = toInterfaceContractId shareRules
-      pricing = PoolPricing; priceLimits = generousLimits
+      pricing = PoolPricing; priceLimits = generousLimits; accrualTolerance = hours 1
   priceCid <- submit (actAs [dec, custodian]) do
     createCmd (firstPrice vaultId dec custodian [dec] 0.0 0.0 None now (addRelTime now (hours 1)))
   rulesCid <- submit dec (createCmd DecRules with dec; members = [m1, m2, m3]; threshold = 2)
